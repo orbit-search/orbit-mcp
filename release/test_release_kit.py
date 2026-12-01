@@ -6818,6 +6818,47 @@ class AutoRollbackHardeningTest(unittest.TestCase):
                 why_trunc = rv.auto_rollback_block_reason(svc_fw, store, latest, token="tok")
             self.assertIn("truncated at 300 files", why_trunc or "")
 
+            # Renaming a file out of forward_only_paths is also caught via previous_filename.
+            renamed = {
+                "commits": [{"sha": "3" * 40, "commit": {"message": "Move migration"}}],
+                "total_commits": 1,
+                "files": [{"filename": "archive/001.sql", "previous_filename": "db/migrations/001.sql"}],
+            }
+            with mock.patch.object(rr, "github_json", return_value=renamed):
+                why_rename = rv.auto_rollback_block_reason(svc_fw, store, latest, token="tok")
+            self.assertIn("db/migrations/001.sql", why_rename or "")
+
+            # Unknown rollback target commit fails closed under require_verified=True.
+            no_base = _record(
+                release_id="20261021T110000Z-444444444",
+                commit="4" * 40,
+                previous={"release_id": None, "commit": None, "images": {"app": f"{REPO}@{OLD}"}, "workloads": {}},
+            )
+            _save(store, no_base)
+            why_nobase = rv.auto_rollback_block_reason(SERVICE, store, no_base, token="tok", require_verified=True)
+            self.assertIn("rollback target commit unknown", why_nobase or "")
+
+            # Forward-only hold (auto_rollback.status == 'skipped') makes failed_exit return EXIT_FAILED.
+            held_rec = _record(
+                release_id="20261021T120000Z-555555555",
+                commit="5" * 40,
+                auto_rollback={"status": "skipped", "reason": "forward-only"},
+            )
+            _save(store, held_rec)
+            self.assertEqual(rv.failed_exit(SERVICE, store, held_rec["release_id"]), rv.EXIT_FAILED)
+            light_full = dataclasses.replace(rl.parse_light(light_data("cloud_run")), tier="full")
+            self.assertEqual(rl.failed_exit(light_full, True, held_rec), rv.EXIT_FAILED)
+
+            # Storage read errors in safe_previous_target propagate instead of returning an unchecked record.
+            class BrokenStore(rr.LocalStore):
+                def read(self, name: str):
+                    if name == rr.record_name(bad["release_id"]):
+                        raise rr.RecordError("transient GCS 503")
+                    return super().read(name)
+
+            with self.assertRaisesRegex(rr.RecordError, "transient GCS 503"):
+                rb.safe_previous_target(BrokenStore(Path(tmp)), latest)
+
 
 if __name__ == "__main__":
     unittest.main()

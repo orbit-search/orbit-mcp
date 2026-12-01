@@ -3097,12 +3097,15 @@ def finish_inconclusive(service: LightService, store: rr.Store, record: dict, ke
     )
 
 
-def failed_exit(service: LightService, owner_ok: bool) -> int:
+def failed_exit(service: LightService, owner_ok: bool, record: dict | None = None) -> int:
     """The watch's exit code once a failed verdict was handled (as release_verify.failed_exit).
 
     With an automatic rollback the rollback build carries the failure, so the watch ends green (unless no
-    owner could be recorded). Without one (tier check_only) nothing else ends red, so the watch does.
+    owner could be recorded). Without one (tier check_only, or a forward-only hold that skipped automatic
+    rollback) nothing else ends red, so the watch does.
     """
+    if record is not None and (record.get("auto_rollback") or {}).get("status") == "skipped":
+        return rv.EXIT_FAILED
     return rv.EXIT_OK if owner_ok and service.auto_rollback else rv.EXIT_FAILED
 
 
@@ -3111,7 +3114,8 @@ def cmd_watch(args: argparse.Namespace, service: LightService, store: rr.Store, 
     record = rr.read_record(store, args.release_id)
     if (record.get("verdict") or {}).get("status") == "failed":
         on_failed(service, store, record)
-        return failed_exit(service, rv.require_owner(store, rr.read_record(store, record["release_id"])))
+        latest = rr.read_record(store, record["release_id"])
+        return failed_exit(service, rv.require_owner(store, latest), latest)
     finished = rr.parse_utc(record["times"].get("deploy_finished") or record["times"]["deploy_started"])
     checkpoints = sorted(int(value) for value in (args.checkpoints or " ".join(map(str, service.checkpoints))).split())
     checkpoints = rv.ro.restore_extensions(record, checkpoints)
@@ -3128,7 +3132,8 @@ def cmd_watch(args: argparse.Namespace, service: LightService, store: rr.Store, 
             if (current.get("verdict") or {}).get("status") == "failed":
                 # A manual check completed it with a failed verdict after this watch's first read: act on it.
                 on_failed(service, store, current)
-                return failed_exit(service, rv.require_owner(store, rr.read_record(store, record["release_id"])))
+                latest = rr.read_record(store, record["release_id"])
+                return failed_exit(service, rv.require_owner(store, latest), latest)
             continue
         wait = (finished + timedelta(minutes=minutes) - datetime.now(rr.UTC)).total_seconds()
         if wait > 0:
@@ -3244,12 +3249,12 @@ def cmd_watch(args: argparse.Namespace, service: LightService, store: rr.Store, 
         if regressions:
             saved = _fail(service, store, saved, key, regressions, new_errors)
             on_failed(service, store, saved)
-            return failed_exit(service, owner_ok)
+            return failed_exit(service, owner_ok, rr.read_record(store, saved["release_id"]))
         if (saved.get("verdict") or {}).get("status") == "failed":
             # A manual check failed the release while this watch slept or checked. That check only records
             # and alerts, so the watch acts on it, as release_verify does after apply_result.
             on_failed(service, store, saved)
-            return failed_exit(service, owner_ok)
+            return failed_exit(service, owner_ok, rr.read_record(store, saved["release_id"]))
         if fresh:
             rv.post_warnings(service, store, saved, fresh, command=rollback_command(service, saved))
         if last:
@@ -3271,7 +3276,8 @@ def cmd_watch(args: argparse.Namespace, service: LightService, store: rr.Store, 
             if (final.get("verdict") or {}).get("status") == "failed":
                 # A manual check failed the release after this checkpoint's save; the final write kept it.
                 on_failed(service, store, final)
-                return failed_exit(service, rv.require_owner(store, final))
+                latest = rr.read_record(store, final["release_id"])
+                return failed_exit(service, rv.require_owner(store, latest), latest)
             rr.post_status(
                 "up" if checked else "warning",
                 service.name,

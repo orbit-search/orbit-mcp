@@ -3135,9 +3135,13 @@ def failed_exit(service: rc.Service, store: rr.Store, release_id: str) -> int:
     """The watch's exit code once a failed verdict was handled.
 
     With an automatic rollback the rollback build carries the failure, so the watch ends green (unless no
-    owner could be recorded). Without one (tier check_only) nothing else ends red, so the watch does.
+    owner could be recorded). Without one (tier check_only, or a forward-only hold that skipped automatic
+    rollback) nothing else ends red, so the watch does.
     """
-    if not require_owner(store, rr.read_record(store, release_id)):
+    current = rr.read_record(store, release_id)
+    if not require_owner(store, current):
+        return EXIT_FAILED
+    if (current.get("auto_rollback") or {}).get("status") == "skipped":
         return EXIT_FAILED
     return EXIT_OK if service.auto_rollback else EXIT_FAILED
 
@@ -3262,7 +3266,13 @@ def auto_rollback_block_reason(
                 return f"commit {sha} marked forward-only ({detail})" if detail else f"commit {sha} marked forward-only"
     head = record.get("commit")
     forward_paths = tuple(getattr(service, "forward_only_paths", ()) or ())
-    if not base or not head or base == head:
+    if not head:
+        return None
+    if not base:
+        if require_verified:
+            return "cannot verify forward-only trailers/paths (rollback target commit unknown)"
+        return None
+    if base == head:
         return None
     if not token:
         if require_verified:
@@ -3286,7 +3296,12 @@ def auto_rollback_block_reason(
     files = payload.get("files") or []
     if forward_paths:
         matched = sorted(
-            item["filename"] for item in files if str(item.get("filename") or "").startswith(forward_paths)
+            {
+                path
+                for item in files
+                for path in (str(item.get("filename") or ""), str(item.get("previous_filename") or ""))
+                if path and path.startswith(forward_paths)
+            }
         )
         if matched:
             return f"changes forward-only path(s): {', '.join(matched[:5])}"

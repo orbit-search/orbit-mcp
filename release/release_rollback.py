@@ -142,9 +142,8 @@ def safe_previous_target(store: rr.Store, holder: dict) -> dict:
         if prev_id in seen:
             raise rr.RecordError(f"rollback target search looped at {prev_id}")
         seen.add(prev_id)
-        try:
-            candidate = rr.read_record(store, prev_id)
-        except rr.RecordError:
+        candidate, _ = store.read(rr.record_name(prev_id))
+        if candidate is None:
             return _target_from_previous(previous)
         if not _is_unhealthy_target(candidate):
             return _target_from_previous(previous, candidate)
