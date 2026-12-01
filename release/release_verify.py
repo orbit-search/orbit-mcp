@@ -45,14 +45,18 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import math
 import os
 import re
+import shlex
 import shutil
 import ssl
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -839,6 +843,18 @@ def runtime_change(service: rc.Service, record: dict, token: str | None, base: s
     return False, f"its {len(files)} changed files are release tooling, tests, docs or Datadog version lines"
 
 
+def _candidate_metric_values(
+    dd: DatadogClient, metric: rc.Metric, window: tuple[datetime, datetime]
+) -> dict[str, tuple[float | None, float]]:
+    """Candidate values for `metric`, skipping `metric.warmup_minutes` after deploy_finished."""
+    start, end = window
+    if metric.warmup_minutes > 0:
+        start = start + timedelta(minutes=metric.warmup_minutes)
+        if start >= end:
+            return {}
+    return metric_values(dd, metric, start, end)
+
+
 def judge_metrics(
     service: rc.Service,
     dd: DatadogClient,
@@ -858,7 +874,7 @@ def judge_metrics(
     findings = compare(
         metrics,
         {metric.name: metric_values(dd, metric, *baseline) for metric in metrics},
-        {metric.name: metric_values(dd, metric, *window) for metric in metrics},
+        {metric.name: _candidate_metric_values(dd, metric, window) for metric in metrics},
     )
     spread = [
         metric
@@ -884,6 +900,11 @@ def judge_metrics(
                 # A release without runtime code cannot change these values: a warning, never a rollback.
                 finding.status = "no_runtime_change"
                 finding.limit += f"; not judged: {why}"
+    by_name = {metric.name: metric for metric in metrics}
+    for finding in findings:
+        if finding.status == "exceeded" and finding.metric in by_name and not by_name[finding.metric].auto_rollback:
+            finding.status = "warn_only"
+            finding.limit += "; warning only (does not auto-rollback)"
     return findings
 
 
@@ -1068,7 +1089,7 @@ def check_http_pod(
         return Check(name, "failed", [f"no Ready {deployment.name} pod ({len(live)} live)"])
     if not check.get("all_pods", True):
         pods = pods[:1]
-    details, failed, answered, unreachable = [], False, 0, []
+    details, failed, answered, passed, unreachable, failed_pods = [], False, 0, 0, [], set()
     for pod in pods:
         pod_name = pod["metadata"]["name"]
         for attempt in range(PROXY_ATTEMPTS):
@@ -1085,6 +1106,7 @@ def check_http_pod(
         if problem:
             # A request that keeps failing (a timeout, a connection error) can be a hung pod: it fails.
             failed = True
+            failed_pods.add(pod_name)
             details.append(f"{pod_name}: GET {check['path']}: {problem} (after {PROXY_ATTEMPTS} tries)")
             continue
         if _proxy_unreachable(status, body):
@@ -1095,8 +1117,24 @@ def check_http_pod(
             continue
         ok, line = _expect_ok(status, body, check)
         answered += 1
-        failed = failed or not ok
+        if ok:
+            passed += 1
+        else:
+            failed = True
+            failed_pods.add(pod_name)
         details.append(f"{pod_name}: GET {check['path']}: {line}")
+    if failed and passed > 0 and failed_pods:
+        try:
+            fresh_live = rr.live_pods(clients, deployment)
+        except (rr.RecordError, OSError, ValueError):
+            fresh_live = None
+        if fresh_live is not None:
+            staying = {p["metadata"]["name"] for p in fresh_live if not rcap.displaced(p)}
+            if failed_pods.isdisjoint(staying):
+                failed = False
+                details.append(
+                    f"ignored failing pod(s) {', '.join(sorted(failed_pods))} (evicted or terminating during probe)"
+                )
     if not answered:
         failed = True
     waiting = len(live) - len([pod for pod in live if rr.is_ready(pod)])
@@ -1726,6 +1764,17 @@ def evaluate(
         }
         for item in findings
         if item.status == "environmental"
+    ]
+    warnings += [
+        {
+            "kind": "metric",
+            "name": f"{item.metric}:{item.scope}",
+            "text": f"{item.line()}; warning-only metric, so it does not roll back",
+            "suspects": [],
+            "candidates": [],
+        }
+        for item in findings
+        if item.status == "warn_only"
     ]
     judged_metrics = {metric.name for metric in service.metrics if metric.judged}
     judged = sum(
@@ -2915,8 +2964,8 @@ def cmd_watch(
     record = rr.read_record(store, args.release_id)
     if (record.get("verdict") or {}).get("status") == "failed":
         # The deploy checks failed in the prod build: act now, not at the first checkpoint.
-        on_failure(service, store, record, _datadog(service, clients)[0])
-        return EXIT_OK if require_owner(store, rr.read_record(store, record["release_id"])) else EXIT_FAILED
+        on_failure(service, store, record, _datadog(service, clients)[0], token=_token(env))
+        return failed_exit(service, store, record["release_id"])
     finished = rr.parse_utc(record["times"].get("deploy_finished") or record["times"]["deploy_started"])
     checkpoints = sorted(int(value) for value in args.checkpoints.replace(",", " ").split())
     checkpoints = ro.restore_extensions(record, checkpoints)
@@ -2939,8 +2988,8 @@ def cmd_watch(
             if (current.get("verdict") or {}).get("status") == "failed":
                 # Another check (a manual `check --phase window`) completed it with a failed verdict after
                 # this watch's first read. That check only records and alerts: the watch acts on it.
-                on_failure(service, store, current, dd)
-                return EXIT_OK if require_owner(store, rr.read_record(store, record["release_id"])) else EXIT_FAILED
+                on_failure(service, store, current, dd, token=token)
+                return failed_exit(service, store, record["release_id"])
             continue
         due = finished + timedelta(minutes=minutes)
         wait = (due - datetime.now(rr.UTC)).total_seconds()
@@ -3063,7 +3112,8 @@ def cmd_watch(
         if saved["verdict"]["status"] == "failed" or (last and not extend):
             post_result(service, store, saved, result)
             if saved["verdict"]["status"] == "failed":
-                on_failure(service, store, saved, dd)
+                on_failure(service, store, saved, dd, token=token)
+                return failed_exit(service, store, record["release_id"])
             return (
                 EXIT_FAILED
                 if saved["verdict"]["status"] == "inconclusive"
@@ -3071,12 +3121,25 @@ def cmd_watch(
                 else EXIT_OK
             )
     final_record = rr.read_record(store, record["release_id"])
+    if (final_record.get("verdict") or {}).get("status") == "failed":
+        return failed_exit(service, store, record["release_id"])
     return (
         EXIT_FAILED
-        if (final_record.get("verdict") or {}).get("status") not in ("passed", "warning", "failed")
+        if (final_record.get("verdict") or {}).get("status") not in ("passed", "warning")
         or not require_owner(store, final_record)
         else EXIT_OK
     )
+
+
+def failed_exit(service: rc.Service, store: rr.Store, release_id: str) -> int:
+    """The watch's exit code once a failed verdict was handled.
+
+    With an automatic rollback the rollback build carries the failure, so the watch ends green (unless no
+    owner could be recorded). Without one (tier check_only) nothing else ends red, so the watch does.
+    """
+    if not require_owner(store, rr.read_record(store, release_id)):
+        return EXIT_FAILED
+    return EXIT_OK if service.auto_rollback else EXIT_FAILED
 
 
 def _record_checkpoint_error(store: rr.Store, record: dict, minutes: int, error: str, *, final: bool) -> None:
@@ -3103,12 +3166,201 @@ def _record_checkpoint_error(store: rr.Store, record: dict, minutes: int, error:
         print(f"WARNING: could not record the checkpoint error: {write_error}", file=sys.stderr, flush=True)
 
 
-def on_failure(service: rc.Service, store: rr.Store, record: dict, dd: DatadogClient | None = None) -> None:
+NO_AUTO_ROLLBACK_RE = re.compile(
+    r"(?mi)^(?:No-auto-rollback|Forward-only)\s*:\s*(.*)$|\[(?:no-auto-rollback|forward-only)\]"
+)
+
+
+def _is_non_image_deploy_file(code: rc.Code, path: str) -> bool:
+    """True for deploy/manifest files that an image-only rollback cannot undo (excludes Dockerfile)."""
+    if path.startswith("release/") or not code.is_deploy(path):
+        return False
+    return not path.rsplit("/", 1)[-1].startswith("Dockerfile")
+
+
+def _rollback_target_spec(record: dict) -> str:
+    """Target argument (`previous`, `previous-of:<id>`, or `<release_id>`) that start_rollback will pass."""
+    suggested = ((record.get("rollback_suggestion") or {}).get("target")) or {}
+    target = suggested.get("rollback_to") or suggested.get("release_id")
+    if not target or target == (record.get("previous") or {}).get("release_id"):
+        return "previous"
+    return str(target)
+
+
+def _resolve_target_for_safety(store: rr.Store, record: dict) -> tuple[str | None, str | None, list[dict]]:
+    """Return (target_release_id, target_commit, records_crossed) for the exact rollback target.
+
+    Resolves the same healthy target that `release_rollback.resolve_target` will deploy (walking past
+    failed/rolled-back releases) so the forward-only check covers every commit the rollback will undo.
+    """
+    import release_rollback as rb
+
+    spec = _rollback_target_spec(record)
+    target_id: str | None = None
+    target_commit: str | None = None
+    try:
+        if spec == "previous":
+            resolved = rb.safe_previous_target(store, record)
+            target_id, target_commit = resolved.get("release_id"), resolved.get("commit")
+        elif spec.startswith(rb.PREVIOUS_OF):
+            culprit = rr.read_record(store, spec[len(rb.PREVIOUS_OF) :])
+            resolved = rb.safe_previous_target(store, culprit)
+            target_id, target_commit = resolved.get("release_id"), resolved.get("commit")
+        else:
+            resolved = rr.read_record(store, spec)
+            target_id, target_commit = resolved.get("release_id"), resolved.get("commit")
+    except rr.RecordError:
+        suggested = ((record.get("rollback_suggestion") or {}).get("target")) or {}
+        target_id = suggested.get("release_id") or (record.get("previous") or {}).get("release_id")
+        target_commit = suggested.get("commit") or (record.get("previous") or {}).get("commit")
+    crossed: list[dict] = [record]
+    seen: set[str] = {str(record.get("release_id") or "")}
+    cur = record
+    while True:
+        prev = cur.get("previous") or {}
+        prev_id = prev.get("release_id")
+        prev_commit = prev.get("commit")
+        if not prev_id or prev_id == target_id or (target_commit and prev_commit == target_commit) or prev_id in seen:
+            break
+        seen.add(prev_id)
+        try:
+            nxt = rr.read_record(store, prev_id)
+        except rr.RecordError:
+            break
+        crossed.append(nxt)
+        cur = nxt
+    return target_id, target_commit, crossed
+
+
+def auto_rollback_block_reason(
+    service: rc.Service,
+    store: rr.Store,
+    record: dict,
+    token: str | None = None,
+    *,
+    require_verified: bool = False,
+) -> str | None:
+    """Return why a failed release must hold instead of auto-rolling back, or None if rollback is safe.
+
+    Blocks automatic rollback when:
+    1. Any commit between the resolved safe rollback target and the running release carries a
+       `No-auto-rollback:` or `Forward-only:` trailer/tag.
+    2. Any changed file in that range matches `service.forward_only_paths`.
+    3. For GKE image-only rollbacks: every runtime-changed file is a non-Dockerfile deploy/manifest
+       file (e.g. `k8/`), which rolling back the container image cannot undo.
+    4. The GitHub comparison fails (or is missing/truncated when `require_verified=True`), so full
+       commit bodies or `forward_only_paths` cannot be verified (fail closed).
+    """
+    _, base, crossed = _resolve_target_for_safety(store, record)
+    for rec in crossed:
+        for item in rec.get("commits") or []:
+            text = str(item.get("message") or item.get("title") or "")
+            match = NO_AUTO_ROLLBACK_RE.search(text)
+            if match:
+                detail = (match.group(1) or "").strip()
+                sha = str(item.get("sha") or "")[:9]
+                return f"commit {sha} marked forward-only ({detail})" if detail else f"commit {sha} marked forward-only"
+    head = record.get("commit")
+    forward_paths = tuple(getattr(service, "forward_only_paths", ()) or ())
+    if not base or not head or base == head:
+        return None
+    if not token:
+        if require_verified:
+            return "cannot verify forward-only trailers/paths (GitHub token unavailable)"
+        return None
+    try:
+        payload = rr.github_json(f"repos/{service.github_repo}/compare/{base}...{head}?per_page=250", token)
+    except GuardError as error:
+        return f"cannot verify forward-only trailers/paths (GitHub compare failed: {error})"
+    commits = payload.get("commits") or []
+    for item in commits:
+        msg = str((item.get("commit") or {}).get("message") or "")
+        match = NO_AUTO_ROLLBACK_RE.search(msg)
+        if match:
+            detail = (match.group(1) or "").strip()
+            sha = str(item.get("sha") or "")[:9]
+            return f"commit {sha} marked forward-only ({detail})" if detail else f"commit {sha} marked forward-only"
+    total_commits = payload.get("total_commits")
+    if isinstance(total_commits, int) and total_commits > len(commits):
+        return f"cannot verify all forward-only trailers (GitHub compare returned {len(commits)} of {total_commits} commits)"
+    files = payload.get("files") or []
+    if forward_paths:
+        matched = sorted(
+            item["filename"] for item in files if str(item.get("filename") or "").startswith(forward_paths)
+        )
+        if matched:
+            return f"changes forward-only path(s): {', '.join(matched[:5])}"
+        if len(files) >= 300:
+            return "cannot verify forward_only_paths (GitHub compare file list truncated at 300 files)"
+    if not files or len(files) >= 300:
+        return None
+    if isinstance(service, rc.Service):
+        runtime = runtime_files(service.code, files)
+        if runtime and all(_is_non_image_deploy_file(service.code, path) for path in runtime):
+            return f"deploy/manifest-only change (image-only rollback cannot undo {', '.join(runtime[:5])})"
+    return None
+
+
+def forward_only_hold(service: rc.Service, store: rr.Store, record: dict, why: str, *, force: bool = False) -> bool:
+    """Hold automatic prod deploys on a failed release without rolling back; alert once."""
+    if not force and os.environ.get("RELEASE_AUTO_ROLLBACK", "").strip() != "1":
+        print(f"Automatic rollback skipped ({why}); RELEASE_AUTO_ROLLBACK is not 1", flush=True)
+        return False
+    release_id = record["release_id"]
+    resume = (
+        f"merge a forward fix whose commit message has the trailer `Fixes-release: {release_id}`, or run "
+        f"`{service.kit_command('release_gate.py', 'resume')} --reason '<why>'`"
+    )
+
+    def change(current: dict) -> None:
+        if current.get("promote_hold"):
+            return
+        current["promote_hold"] = {
+            "status": "held",
+            "forward_only": True,
+            "since": rr.utc_now(),
+            "reason": why[:300],
+            "rolled_back_release": release_id,
+            "rolled_back_commit": record["commit"],
+            "prs": [],
+            "resume": resume,
+        }
+        current["auto_rollback"] = {"status": "skipped", "reason": why[:300], "at": rr.utc_now()}
+
+    saved = rr.update_record(store, release_id, change, "forward_only_hold", {"why": why[:200]})
+    location = store.location(rr.record_name(release_id))
+    mentions = failure_mentions(saved, load_people(), likely_prs(saved))
+    detail = (
+        f"{service.title} prod release {release_id} ({record['commit'][:9]}) failed release-verify, "
+        f"but automatic rollback was skipped: {why}. Production still runs it and automatic prod deploys "
+        f"hold until a commit with `Fixes-release: {release_id}` merges or a human resumes. Record {location}"
+    )
+    return alert_once(service, store, saved, "on hold", mentions, detail, words="release failed · forward-only hold")
+
+
+def on_failure(
+    service: rc.Service,
+    store: rr.Store,
+    record: dict,
+    dd: DatadogClient | None = None,
+    *,
+    token: str | None = None,
+) -> None:
     """A failed prod release: start the rollback (tiers with automatic rollback), else ping the author.
 
     After an automatic rollback, watch_rollback judges the regressed metrics on the rollback target.
     """
     if service.auto_rollback:
+        auto_on = os.environ.get("RELEASE_AUTO_ROLLBACK", "").strip() == "1"
+        if auto_on and not token:
+            try:
+                token = rr.github_token(service.prod)
+            except GuardError:
+                token = None
+        why = auto_rollback_block_reason(service, store, record, token, require_verified=auto_on)
+        if why:
+            forward_only_hold(service, store, record, why)
+            return
         if start_rollback(service, store, record, followed=lambda status: status == "SUCCESS"):
             print(f"After the rollback: {watch_rollback(service, store, dd, record)}", flush=True)
         return
@@ -3477,12 +3729,205 @@ def window_sources(service: rc.Service) -> list[Path]:
     return sources
 
 
+def _k8s_window_job_name(service_name: str, release_id: str) -> str:
+    """Build a deterministic, DNS-1123-safe Kubernetes Job name (<= 63 chars)."""
+    safe_service = re.sub(r"[^a-z0-9-]+", "-", service_name.lower()).strip("-")[:32] or "svc"
+    digest = hashlib.sha256(f"{service_name}:{release_id}".encode("utf-8")).hexdigest()[:12]
+    return f"rv-{safe_service}-{digest}"
+
+
+def _window_source_gcs_uri(store_uri: str, service_name: str, release_id: str) -> str:
+    """Return the GCS object URI used to pass the watch-window source bundle to a K8s Job."""
+    if store_uri.startswith("gs://"):
+        bucket = store_uri[5:].split("/", 1)[0]
+    else:
+        bucket = "orbit-search-release-records"
+    safe_release = re.sub(r"[^A-Za-z0-9._-]+", "-", release_id).strip("-") or "latest"
+    return f"gs://{bucket}/_window-sources/{service_name}/{safe_release}.tgz"
+
+
+def schedule_k8s_window_job(
+    *,
+    service_name: str,
+    project: str,
+    region: str,
+    source_dir: Path,
+    store_uri: str,
+    release_id: str,
+    watch_args: list[str],
+    k8s_cluster: str,
+    k8s_namespace: str = "release-verify",
+    k8s_service_account: str = "release-verify",
+    target_cluster: str = "",
+    slack_disabled: bool = False,
+    auto_rollback: bool = False,
+) -> tuple[str, str]:
+    """Upload the watch-window source bundle to GCS and launch a lightweight Spot K8s Job.
+
+    Replaces sleeping 60-180 min Cloud Build VMs (~$0.36/hr e2-standard-2) with a
+    50m/256Mi Spot pod (~$0.002/hr) running the exact same watch script.
+    """
+    job_name = _k8s_window_job_name(service_name, release_id)
+    gcs_uri = _window_source_gcs_uri(store_uri, service_name, release_id)
+
+    with tempfile.TemporaryDirectory(prefix="release-window-") as tmp:
+        tgz_path = Path(tmp) / f"{job_name}.tgz"
+        with tarfile.open(tgz_path, "w:gz") as tar:
+            for item in sorted(source_dir.rglob("*")):
+                if item.is_file():
+                    tar.add(item, arcname=item.relative_to(source_dir).as_posix())
+        rr.run_command(["gcloud", "storage", "cp", str(tgz_path), gcs_uri, "--quiet"], timeout=300)
+
+        script_lines = [
+            "set -euo pipefail",
+            f"gcloud storage cp {shlex.quote(gcs_uri)} /tmp/src.tgz --quiet",
+            "mkdir -p /workspace && tar -xzf /tmp/src.tgz -C /workspace && cd /workspace",
+        ]
+        if not slack_disabled:
+            script_lines.append(
+                f'export WEBHOOK_ORBIT="$(gcloud secrets versions access latest '
+                f'--secret=slack-webhook-workspace-orbit --project={shlex.quote(project)})"'
+            )
+        if target_cluster:
+            script_lines.extend(
+                [
+                    "mkdir -p /workspace/.kube",
+                    "export KUBECONFIG=/workspace/.kube/config",
+                    f"gcloud container clusters get-credentials {shlex.quote(target_cluster)} "
+                    f"--region {shlex.quote(region)} --project {shlex.quote(project)} --quiet",
+                ]
+            )
+        script_lines.append(" ".join(shlex.quote(arg) for arg in watch_args))
+
+        env_vars = [
+            {"name": "USE_GKE_GCLOUD_AUTH_PLUGIN", "value": "True"},
+            {"name": "RELEASE_SLACK_DISABLED", "value": "1" if slack_disabled else ""},
+            {"name": "RELEASE_AUTO_ROLLBACK", "value": "1" if auto_rollback else ""},
+        ]
+        manifest = {
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": {
+                "name": job_name,
+                "namespace": k8s_namespace,
+                "labels": {
+                    "app.kubernetes.io/name": "release-verify-window",
+                    "orbit.io/service": re.sub(r"[^a-z0-9-]+", "-", service_name.lower()).strip("-")[:63],
+                },
+            },
+            "spec": {
+                "ttlSecondsAfterFinished": 86400,
+                "activeDeadlineSeconds": 14400,
+                "backoffLimit": 1,
+                "template": {
+                    "metadata": {
+                        "labels": {
+                            "app.kubernetes.io/name": "release-verify-window",
+                        }
+                    },
+                    "spec": {
+                        "serviceAccountName": k8s_service_account,
+                        "restartPolicy": "OnFailure",
+                        "nodeSelector": {"orbit.io/tier": "spot"},
+                        "containers": [
+                            {
+                                "name": "watch",
+                                "image": "gcr.io/cloud-builders/kubectl",
+                                "command": ["bash", "-c", "\n".join(script_lines)],
+                                "env": env_vars,
+                                "resources": {
+                                    "requests": {"cpu": "50m", "memory": "256Mi"},
+                                    "limits": {"cpu": "500m", "memory": "1Gi"},
+                                },
+                            }
+                        ],
+                    },
+                },
+            },
+        }
+        manifest_path = Path(tmp) / f"{job_name}.json"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        kubeconfig_path = Path(tmp) / "kubeconfig"
+        rr.run_command(
+            [
+                "gcloud",
+                "container",
+                "clusters",
+                "get-credentials",
+                k8s_cluster,
+                f"--region={region}",
+                f"--project={project}",
+                "--quiet",
+            ],
+            env={**os.environ, "KUBECONFIG": str(kubeconfig_path)},
+            timeout=120,
+        )
+        existing_raw = rr.run_command(
+            [
+                "kubectl",
+                "--kubeconfig",
+                str(kubeconfig_path),
+                "get",
+                "job",
+                job_name,
+                "-n",
+                k8s_namespace,
+                "--ignore-not-found",
+                "-o",
+                "json",
+            ],
+            timeout=60,
+        )
+
+        should_create = True
+        if existing_raw.strip():
+            existing = json.loads(existing_raw)
+            status = existing.get("status") or {}
+            conditions = {
+                c.get("type"): c.get("status") for c in (status.get("conditions") or []) if isinstance(c, dict)
+            }
+            ended = conditions.get("Complete") == "True" or conditions.get("Failed") == "True"
+            if ended:
+                # Replace a finished/failed Job cleanly so rescheduling starts a fresh attempt.
+                rr.run_command(
+                    [
+                        "kubectl",
+                        "--kubeconfig",
+                        str(kubeconfig_path),
+                        "delete",
+                        "job",
+                        job_name,
+                        "-n",
+                        k8s_namespace,
+                        "--ignore-not-found",
+                        "--wait=true",
+                    ],
+                    timeout=120,
+                )
+            else:
+                # Preserve an already-active watch Job so a duplicate trigger does not disrupt it.
+                should_create = False
+
+        if should_create:
+            rr.run_command(
+                ["kubectl", "--kubeconfig", str(kubeconfig_path), "create", "-f", str(manifest_path)],
+                timeout=120,
+            )
+
+    job_id = f"k8s-job/{job_name}"
+    url = (
+        f"https://console.cloud.google.com/kubernetes/job/"
+        f"{region}/{k8s_cluster}/{k8s_namespace}/{job_name}?project={project}"
+    )
+    return job_id, url
+
+
 def cmd_schedule_window(
     args: argparse.Namespace, service: rc.Service, env: rc.Environment, store: rr.Store, clients: rr.Clients
 ) -> int:
-    """Submit the watch-window build with only the kit and the source tree as its source.
+    """Submit the watch-window job (K8s Spot Job when RELEASE_WINDOW_K8S_CLUSTER is set, else Cloud Build).
 
-    It is a separate build, so the prod build ends at once and the next
+    It runs asynchronously, so the prod build ends at once and the next
     deploy does not wait for the window (single flight counts only builds of
     the prod triggers and rollback builds).
     """
@@ -3492,27 +3937,62 @@ def cmd_schedule_window(
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
     checkpoints = args.checkpoints or ",".join(str(value) for value in service.checkpoints)
-    substitutions = (
-        f"_SERVICE={service.name},_STORE={args.store or service.store},_RELEASE_ID={args.release_id},"
-        f"_CHECKPOINTS={checkpoints.replace(',', ' ')},_SLACK_DISABLED={'1' if args.no_slack else ''},"
-        f"_AUTO_ROLLBACK={'' if args.no_slack else '1'}"
-    )
-    command = [
-        "gcloud",
-        "builds",
-        "submit",
-        str(source),
-        f"--config={source / service.window_config}",
-        f"--region={env.region}",
-        f"--project={env.project}",
-        f"--substitutions={substitutions}",
-        "--async",
-        "--format=value(id)",
-    ]
-    build_id = rr.run_command(command, timeout=600).strip()
+    store_uri = args.store or service.store
+    k8s_cluster = (getattr(args, "k8s_cluster", "") or os.environ.get("RELEASE_WINDOW_K8S_CLUSTER", "")).strip()
+    if k8s_cluster and os.environ.get("RELEASE_WINDOW_RUNNER", "").strip() != "cloud-build":
+        watch_args = [
+            "python3",
+            "release/release_verify.py",
+            "watch",
+            "--service",
+            service.name,
+            "--store",
+            store_uri,
+            "--release-id",
+            args.release_id,
+            "--checkpoints",
+            checkpoints.replace(",", " "),
+            "--max-window-minutes",
+            "180",
+        ]
+        build_id, build_url = schedule_k8s_window_job(
+            service_name=service.name,
+            project=env.project,
+            region=env.region,
+            source_dir=source,
+            store_uri=store_uri,
+            release_id=args.release_id,
+            watch_args=watch_args,
+            k8s_cluster=k8s_cluster,
+            k8s_namespace=os.environ.get("RELEASE_WINDOW_K8S_NAMESPACE", "release-verify"),
+            k8s_service_account=os.environ.get("RELEASE_WINDOW_K8S_SA", "release-verify"),
+            target_cluster=env.cluster,
+            slack_disabled=bool(args.no_slack),
+            auto_rollback=not bool(args.no_slack),
+        )
+    else:
+        substitutions = (
+            f"_SERVICE={service.name},_STORE={store_uri},_RELEASE_ID={args.release_id},"
+            f"_CHECKPOINTS={checkpoints.replace(',', ' ')},_SLACK_DISABLED={'1' if args.no_slack else ''},"
+            f"_AUTO_ROLLBACK={'' if args.no_slack else '1'}"
+        )
+        command = [
+            "gcloud",
+            "builds",
+            "submit",
+            str(source),
+            f"--config={source / service.window_config}",
+            f"--region={env.region}",
+            f"--project={env.project}",
+            f"--substitutions={substitutions}",
+            "--async",
+            "--format=value(id)",
+        ]
+        build_id = rr.run_command(command, timeout=600).strip()
+        build_url = rr.build_url(env, build_id)
     window_build = {
         "id": build_id,
-        "url": rr.build_url(env, build_id),
+        "url": build_url,
         "checkpoints_minutes": [int(value) for value in checkpoints.replace(",", " ").split()],
     }
     rr.update_record(
@@ -3607,6 +4087,11 @@ def main(argv: list[str] | None = None) -> int:
     schedule.add_argument("--release-id-file")
     schedule.add_argument("--checkpoints", default="")
     schedule.add_argument("--source-dir", default="/workspace/release-verify-src")
+    schedule.add_argument(
+        "--k8s-cluster",
+        default="",
+        help="run the watch window as a Spot K8s Job on this cluster instead of Cloud Build (also RELEASE_WINDOW_K8S_CLUSTER)",
+    )
     schedule.add_argument(
         "--no-slack", action="store_true", help="test runs: the window build posts nothing and never rolls back"
     )

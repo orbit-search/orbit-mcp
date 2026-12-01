@@ -120,10 +120,10 @@ class Runner(Protocol):
     def __call__(self, args: list[str], /, timeout: float = 120) -> str: ...
 
 
-def run_command(args: list[str], timeout: float = 120) -> str:
+def run_command(args: list[str], timeout: float = 120, env: dict[str, str] | None = None) -> str:
     """Run a CLI command and return stdout; raise RecordError with stderr on failure."""
     try:
-        result = subprocess.run(args, check=False, capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(args, check=False, capture_output=True, text=True, timeout=timeout, env=env)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise RecordError(f"{' '.join(args[:4])} failed: {error}") from None
     if result.returncode != 0:
@@ -726,16 +726,18 @@ def commits_between(repo: str, base: str | None, head: str, token: str) -> tuple
     payload = github_json(f"repos/{repo}/compare/{base}...{head}?per_page=250", token)
     commits = []
     for item in payload.get("commits") or []:
-        title = item["commit"]["message"].splitlines()[0]
+        message = item["commit"]["message"]
+        title = message.splitlines()[0]
         pr = PR_IN_TITLE_RE.search(title)
-        commits.append(
-            {
-                "sha": item["sha"],
-                "title": title,
-                "pr": int(pr.group(1)) if pr else None,
-                "author": (item.get("author") or {}).get("login") or item["commit"]["author"]["name"],
-            }
-        )
+        entry = {
+            "sha": item["sha"],
+            "title": title,
+            "pr": int(pr.group(1)) if pr else None,
+            "author": (item.get("author") or {}).get("login") or item["commit"]["author"]["name"],
+        }
+        if re.search(r"^\s*(?:No-auto-rollback|Forward-only)\s*:", message, re.IGNORECASE | re.MULTILINE):
+            entry["message"] = message
+        commits.append(entry)
     note = f"compare {status}"
     if int(payload.get("total_commits") or 0) > len(commits):
         note += f"; {payload['total_commits']} commits, list truncated to {len(commits)}"

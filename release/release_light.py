@@ -219,6 +219,8 @@ class LightService:
     version_field: str = ""
     # Kind static_site: the live site, the publisher's GitHub check run, the pages that must answer.
     site: rst.Site | None = None
+    # Repository path prefixes whose changes are forward-only (hold on failure, never auto-rollback).
+    forward_only_paths: tuple[str, ...] = ()
 
     metrics: tuple = ()
     signals = rc.Signals()
@@ -397,6 +399,7 @@ def parse_light(data: dict, path: Path | None = None) -> LightService:
         log_min_spread=int(verify.get("log_min_spread") or 1),
         path=path,
         tier=tier,
+        forward_only_paths=tuple(verify.get("forward_only_paths") or data.get("forward_only_paths") or ()),
     )
     if kind == "vercel":
         if tier != "full":
@@ -484,9 +487,9 @@ def parse_vercel(data: dict, where: str, common: dict, verify: dict) -> LightSer
             )
     limit = rvc.ShareLimit(
         ratio=float(verify.get("max_5xx_ratio") or 3.0),
-        absolute=float(verify.get("max_5xx_absolute") or 0.02),
-        min_requests=int(verify.get("min_requests") or 50),
-        min_errors=int(verify.get("min_5xx") or 5),
+        absolute=float(verify.get("max_5xx_absolute") or 0.05),
+        min_requests=int(verify.get("min_requests") or 200),
+        min_errors=int(verify.get("min_5xx") or 15),
     )
     return LightService(
         **common,
@@ -588,9 +591,9 @@ def parse_railway(data: dict, where: str, common: dict, verify: dict) -> LightSe
         log_min_count=int(verify.get("log_min_count") or 3),
         share_limit=rvc.ShareLimit(
             ratio=float(verify.get("max_5xx_ratio") or 3.0),
-            absolute=float(verify.get("max_5xx_absolute") or 0.02),
-            min_requests=int(verify.get("min_requests") or 50),
-            min_errors=int(verify.get("min_5xx") or 5),
+            absolute=float(verify.get("max_5xx_absolute") or 0.05),
+            min_requests=int(verify.get("min_requests") or 200),
+            min_errors=int(verify.get("min_5xx") or 15),
         ),
     )
 
@@ -2376,16 +2379,37 @@ def check_promoted_revisions(service: LightService, record: dict, after: dict[st
     )
 
 
+MISSING_FILE = re.compile(r"FileNotFoundError: \[Errno 2\] No such file or directory: '([^']+)'")
+
+
+def removed_file_error(name: str, error: str) -> bool:
+    """The DAG processor read a file the sync deleted: FileNotFoundError naming that file itself.
+
+    Airflow keeps such an error until it rescans, so a release that removes a DAG file would otherwise
+    count its own removal as a new import failure (orbit-airflow release 20261130T225210Z-d6331bdc8).
+    """
+    match = MISSING_FILE.fullmatch(error.strip())
+    if not match or not name:
+        return False
+    missing = match.group(1)
+    # Airflow names the file absolutely (/home/airflow/gcs/dags/x.py) or relative to the DAG folder (x.py).
+    return missing == name or (not name.startswith("/") and missing.endswith("/dags/" + name))
+
+
 def check_import_errors(service: LightService, record: dict, after: dict[str, dict]) -> rv.Check:
-    """No DAG file fails to import that imported before the sync (or fails with another error now)."""
+    """No DAG file fails to import that imported before the sync (or fails with another error now).
+
+    Errors for files the sync removed (removed_file_error) do not count."""
     before_snapshot = (record.get("previous_snapshot") or {}).get("composer/import_errors") or {}
     after_snapshot = after.get("composer/import_errors") or {}
     if before_snapshot.get("errors") is None or after_snapshot.get("errors") is None:
         reason = after_snapshot.get("error") or before_snapshot.get("error") or "no import error snapshot"
         return rv.Check("dag_import_errors", "skipped", [reason])
     before, now = before_snapshot["errors"], after_snapshot["errors"]
-    new = {name: error for name, error in now.items() if before.get(name) != error}
+    removed = {name for name, error in now.items() if removed_file_error(name, error)}
+    new = {name: error for name, error in now.items() if before.get(name) != error and name not in removed}
     details = [f"{len(now)} import errors now, {len(before)} before the sync"]
+    details += [f"{repo_path(service, name)}: removed by this release (ignored)" for name in sorted(removed)]
     details += [f"{repo_path(service, name)}: {error[:200]}" for name, error in sorted(new.items())]
     return rv.Check("dag_import_errors", "failed" if new else "passed", details)
 
@@ -2729,6 +2753,12 @@ def on_failed(service: LightService, store: rr.Store, record: dict) -> None:
         forward_hold(service, store, {**record, "migrations": forward_state(service, record)})
         return
     if service.auto_rollback:
+        auto_on = os.environ.get("RELEASE_AUTO_ROLLBACK", "").strip() == "1"
+        token = rr_token(service) if auto_on else None
+        why = rv.auto_rollback_block_reason(service, store, record, token, require_verified=auto_on)
+        if why:
+            rv.forward_only_hold(service, store, record, why)
+            return
         rv.start_rollback(service, store, record)
     else:
         alert(service, store, record)
@@ -3067,12 +3097,21 @@ def finish_inconclusive(service: LightService, store: rr.Store, record: dict, ke
     )
 
 
+def failed_exit(service: LightService, owner_ok: bool) -> int:
+    """The watch's exit code once a failed verdict was handled (as release_verify.failed_exit).
+
+    With an automatic rollback the rollback build carries the failure, so the watch ends green (unless no
+    owner could be recorded). Without one (tier check_only) nothing else ends red, so the watch does.
+    """
+    return rv.EXIT_OK if owner_ok and service.auto_rollback else rv.EXIT_FAILED
+
+
 def cmd_watch(args: argparse.Namespace, service: LightService, store: rr.Store, runner: Runner) -> int:
     """Run the window checks at each checkpoint; fail and alert on a clear new error, else pass at the end."""
     record = rr.read_record(store, args.release_id)
     if (record.get("verdict") or {}).get("status") == "failed":
         on_failed(service, store, record)
-        return rv.EXIT_OK if rv.require_owner(store, rr.read_record(store, record["release_id"])) else rv.EXIT_FAILED
+        return failed_exit(service, rv.require_owner(store, rr.read_record(store, record["release_id"])))
     finished = rr.parse_utc(record["times"].get("deploy_finished") or record["times"]["deploy_started"])
     checkpoints = sorted(int(value) for value in (args.checkpoints or " ".join(map(str, service.checkpoints))).split())
     checkpoints = rv.ro.restore_extensions(record, checkpoints)
@@ -3089,11 +3128,7 @@ def cmd_watch(args: argparse.Namespace, service: LightService, store: rr.Store, 
             if (current.get("verdict") or {}).get("status") == "failed":
                 # A manual check completed it with a failed verdict after this watch's first read: act on it.
                 on_failed(service, store, current)
-                return (
-                    rv.EXIT_OK
-                    if rv.require_owner(store, rr.read_record(store, record["release_id"]))
-                    else rv.EXIT_FAILED
-                )
+                return failed_exit(service, rv.require_owner(store, rr.read_record(store, record["release_id"])))
             continue
         wait = (finished + timedelta(minutes=minutes) - datetime.now(rr.UTC)).total_seconds()
         if wait > 0:
@@ -3209,12 +3244,12 @@ def cmd_watch(args: argparse.Namespace, service: LightService, store: rr.Store, 
         if regressions:
             saved = _fail(service, store, saved, key, regressions, new_errors)
             on_failed(service, store, saved)
-            return rv.EXIT_OK if owner_ok else rv.EXIT_FAILED
+            return failed_exit(service, owner_ok)
         if (saved.get("verdict") or {}).get("status") == "failed":
             # A manual check failed the release while this watch slept or checked. That check only records
             # and alerts, so the watch acts on it, as release_verify does after apply_result.
             on_failed(service, store, saved)
-            return rv.EXIT_OK if owner_ok else rv.EXIT_FAILED
+            return failed_exit(service, owner_ok)
         if fresh:
             rv.post_warnings(service, store, saved, fresh, command=rollback_command(service, saved))
         if last:
@@ -3236,7 +3271,7 @@ def cmd_watch(args: argparse.Namespace, service: LightService, store: rr.Store, 
             if (final.get("verdict") or {}).get("status") == "failed":
                 # A manual check failed the release after this checkpoint's save; the final write kept it.
                 on_failed(service, store, final)
-                return rv.EXIT_OK if rv.require_owner(store, final) else rv.EXIT_FAILED
+                return failed_exit(service, rv.require_owner(store, final))
             rr.post_status(
                 "up" if checked else "warning",
                 service.name,
@@ -3281,42 +3316,71 @@ def window_sources(service: LightService) -> list[Path]:
 
 
 def cmd_schedule_window(args: argparse.Namespace, service: LightService, store: rr.Store, runner: Runner) -> int:
-    """Copy the sources and submit the watch window build; note its id on the record."""
+    """Copy the sources and submit the watch window job (K8s Spot Job or Cloud Build); note its id on the record."""
     source = Path(args.source_dir)
     for path in window_sources(service):
         target = source / path.relative_to(REPO_ROOT)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
     checkpoints = " ".join(str(value) for value in service.checkpoints)
-    substitutions = (
-        f"_SERVICE={service.name},_RELEASE_ID={args.release_id},_CHECKPOINTS={checkpoints},"
-        f"_SLACK_DISABLED={'1' if args.no_slack else ''}"
-    )
-    if service.auto_rollback:
-        # Real releases only: a test run (--no-slack) never rolls back.
-        substitutions += f",_AUTO_ROLLBACK={'' if args.no_slack else '1'}"
-    build_id = rr.run_command(
-        [
-            "gcloud",
-            "builds",
-            "submit",
-            str(source),
-            f"--config={source / service.window_config}",
-            f"--region={service.region}",
-            f"--project={service.project}",
-            f"--substitutions={substitutions}",
-            "--async",
-            "--format=value(id)",
-        ],
-        timeout=600,
-    ).strip()
+    k8s_cluster = (getattr(args, "k8s_cluster", "") or os.environ.get("RELEASE_WINDOW_K8S_CLUSTER", "")).strip()
+    window_entry: dict[str, object]
+    if k8s_cluster and os.environ.get("RELEASE_WINDOW_RUNNER", "").strip() != "cloud-build":
+        watch_args = [
+            "python3",
+            "release/release_light.py",
+            "--service",
+            service.name,
+            "watch",
+            "--release-id",
+            args.release_id,
+            "--checkpoints",
+            checkpoints,
+        ]
+        build_id, build_url = rv.schedule_k8s_window_job(
+            service_name=service.name,
+            project=service.project,
+            region=service.region,
+            source_dir=source,
+            store_uri=service.store,
+            release_id=args.release_id,
+            watch_args=watch_args,
+            k8s_cluster=k8s_cluster,
+            k8s_namespace=os.environ.get("RELEASE_WINDOW_K8S_NAMESPACE", "release-verify"),
+            k8s_service_account=os.environ.get("RELEASE_WINDOW_K8S_SA", "release-verify"),
+            slack_disabled=bool(args.no_slack),
+            auto_rollback=bool(service.auto_rollback) and not bool(args.no_slack),
+        )
+        window_entry = {"id": build_id, "url": build_url, "checkpoints_minutes": list(service.checkpoints)}
+    else:
+        substitutions = (
+            f"_SERVICE={service.name},_RELEASE_ID={args.release_id},_CHECKPOINTS={checkpoints},"
+            f"_SLACK_DISABLED={'1' if args.no_slack else ''}"
+        )
+        if service.auto_rollback:
+            # Real releases only: a test run (--no-slack) never rolls back.
+            substitutions += f",_AUTO_ROLLBACK={'' if args.no_slack else '1'}"
+        build_id = rr.run_command(
+            [
+                "gcloud",
+                "builds",
+                "submit",
+                str(source),
+                f"--config={source / service.window_config}",
+                f"--region={service.region}",
+                f"--project={service.project}",
+                f"--substitutions={substitutions}",
+                "--async",
+                "--format=value(id)",
+            ],
+            timeout=600,
+        ).strip()
+        window_entry = {"id": build_id, "checkpoints_minutes": list(service.checkpoints)}
     rr.update_record(
         store,
         args.release_id,
         lambda current: (
-            current.setdefault("checks", {}).__setitem__(
-                "window_build", {"id": build_id, "checkpoints_minutes": list(service.checkpoints)}
-            ),
+            current.setdefault("checks", {}).__setitem__("window_build", window_entry),
             rv.ro.merge_plan(current, list(service.checkpoints)),
         ),
         "window_scheduled",
@@ -4083,6 +4147,11 @@ def main(argv: list[str] | None = None) -> int:
     schedule = commands.add_parser("schedule-window", help="submit the watch-window build")
     release_id_args(schedule)
     schedule.add_argument("--source-dir", default="/workspace/release-verify-src")
+    schedule.add_argument(
+        "--k8s-cluster",
+        default="",
+        help="run the watch window as a Spot K8s Job on this cluster instead of Cloud Build (also RELEASE_WINDOW_K8S_CLUSTER)",
+    )
     schedule.add_argument("--no-slack", action="store_true")
     turn = commands.add_parser("turn", help="single flight of the deploy build (exit 3: superseded)")
     env_arg(turn)

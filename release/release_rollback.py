@@ -103,12 +103,60 @@ class Plan:
 PREVIOUS_OF = "previous-of:"
 
 
+def _is_unhealthy_target(record: dict) -> bool:
+    """True when a release failed deployment/verification or was itself rolled back."""
+    if record.get("status") != "deployed":
+        return True
+    if (record.get("verdict") or {}).get("status") == "failed":
+        return True
+    if record.get("rolled_back_by"):
+        return True
+    return False
+
+
+def _target_from_previous(previous: dict, fallback_record: dict | None = None) -> dict:
+    """Build a rollback target snapshot from a record's `previous` block (with optional record fallback)."""
+    rec = fallback_record or {}
+    return {
+        "release_id": previous.get("release_id") or rec.get("release_id"),
+        "commit": previous.get("commit") or rec.get("commit"),
+        "images": previous.get("images") or rec.get("images") or {},
+        "workloads": previous.get("workloads") or rec.get("workloads") or {},
+        "artifacts": previous.get("artifacts") or rec.get("artifacts") or {},
+    }
+
+
+def safe_previous_target(store: rr.Store, holder: dict) -> dict:
+    """Walk back from `holder`'s previous release, skipping failed or rolled-back releases.
+
+    Stops at the newest healthy deployed release (or an unrecorded pre-kit baseline snapshot).
+    Raises RecordError if the release chain loops.
+    """
+    current = holder
+    seen: set[str] = {str(holder.get("release_id") or "")}
+    while True:
+        previous = current.get("previous") or {}
+        prev_id = previous.get("release_id")
+        if not prev_id:
+            return _target_from_previous(previous)
+        if prev_id in seen:
+            raise rr.RecordError(f"rollback target search looped at {prev_id}")
+        seen.add(prev_id)
+        try:
+            candidate = rr.read_record(store, prev_id)
+        except rr.RecordError:
+            return _target_from_previous(previous)
+        if not _is_unhealthy_target(candidate):
+            return _target_from_previous(previous, candidate)
+        current = candidate
+
+
 def resolve_target(store: rr.Store, target: str) -> tuple[dict, dict]:
     """Return (newest record, target) where target has release_id, commit, images, workloads.
 
-    "previous" is what ran before the newest record; "previous-of:<release id>" is what ran before
-    that release, from its own "before" snapshot (it works when that release has no recorded
-    predecessor); a release id is that release.
+    "previous" is the newest healthy release before the newest record (walking past failed or
+    rolled-back releases); "previous-of:<release id>" walks back from that release's "before"
+    snapshot; a release id is that release.
     """
     latest = rr.read_record(store, "latest")
     if target == "previous" and latest.get("kind") == "rollback":
@@ -120,14 +168,7 @@ def resolve_target(store: rr.Store, target: str) -> tuple[dict, dict]:
         )
     if target == "previous" or target.startswith(PREVIOUS_OF):
         holder = latest if target == "previous" else rr.read_record(store, target[len(PREVIOUS_OF) :])
-        previous = holder.get("previous") or {}
-        return latest, {
-            "release_id": previous.get("release_id"),
-            "commit": previous.get("commit"),
-            "images": previous.get("images") or {},
-            "workloads": previous.get("workloads") or {},
-            "artifacts": previous.get("artifacts") or {},
-        }
+        return latest, safe_previous_target(store, holder)
     record = rr.read_record(store, target)
     if record.get("status") not in ("deployed", "rolled_back"):
         raise rr.RecordError(f"release {target} has status {record.get('status')}; pick a release that deployed")

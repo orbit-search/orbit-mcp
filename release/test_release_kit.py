@@ -8,6 +8,7 @@ every repository that vendors the kit.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import contextlib
 import io
 import json
@@ -974,6 +975,7 @@ class VerdictTest(unittest.TestCase):
         history=None,
         dd=None,
         checkpoints="15,60",
+        service=SERVICE,
     ):
         args = argparse.Namespace(
             release_id=record["release_id"],
@@ -992,7 +994,7 @@ class VerdictTest(unittest.TestCase):
             mock.patch.object(rv, "print_result"),
             mock.patch.object(rr, "post_slack", return_value=True),
         ):
-            outcome = rv.cmd_watch(args, SERVICE, SERVICE.prod, store, mock.Mock())
+            outcome = rv.cmd_watch(args, service, service.prod, store, mock.Mock())
             return outcome, evaluate.call_count
 
     def test_unclaimed_release_runs_both_checkpoints_and_the_author_owns_it(self):
@@ -1064,6 +1066,37 @@ class VerdictTest(unittest.TestCase):
                 rollback.assert_called_once()
             self.assertEqual((outcome, count), (rv.EXIT_OK, 0))
             self.assertEqual(rr.read_record(store, record["release_id"])["followup"]["state"], "author_owned")
+
+    def _check_only(self):
+        data = service_data(tier="check_only")
+        del data["environments"]["dev"]
+        data["triggers"] = {"prod": ["demo-prod"]}
+        return rc.parse_service(data)
+
+    def test_failed_deploy_without_automatic_rollback_ends_red(self):
+        """Tier check_only: nothing rolls back, so the watch build itself carries the failure."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            record = _record(verdict={"status": "failed"}, followup={})
+            _save(store, record)
+            with mock.patch.object(rv, "on_failure") as on_failure:
+                outcome, count = self._run_owned_watch(store, record, service=self._check_only())
+                on_failure.assert_called_once()
+            self.assertEqual((outcome, count), (rv.EXIT_FAILED, 0))
+
+    def test_failed_checkpoint_ends_red_only_without_automatic_rollback(self):
+        """A failed checkpoint: green when a rollback build follows (full tier), red for check_only."""
+        failed = self._result(result="failed", regressions=[{"kind": "metric", "text": "error rate regressed"}])
+        for service, expected in ((SERVICE, rv.EXIT_OK), (self._check_only(), rv.EXIT_FAILED)):
+            with self.subTest(tier=service.tier), tempfile.TemporaryDirectory() as tmp:
+                store = _store(tmp)
+                record = _record(followup={})
+                _save(store, record)
+                with mock.patch.object(rv, "on_failure") as on_failure:
+                    outcome, count = self._run_owned_watch(store, record, result=failed, service=service)
+                    on_failure.assert_called_once()
+                self.assertEqual((outcome, count), (expected, 1))
+                self.assertEqual(rr.read_record(store, record["release_id"])["verdict"]["status"], "failed")
 
     def test_manual_final_health_pass_of_an_unclaimed_release_is_green(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1642,6 +1675,18 @@ class LogTest(unittest.TestCase):
         self.assertEqual(rs.entry_text({"jsonPayload": {"msg": "x failed"}}), "x failed")
         self.assertEqual(rs.entry_text({"jsonPayload": {"error": {"message": "y"}}}), "y")
 
+    def test_event_lines_are_read(self) -> None:
+        """One JSON object per line named by its event (w-agent): the event is the site, the reason context."""
+        entry = {"jsonPayload": {"event": "ops_request_failed", "reason": "TypeError", "at": "2026-11-10T21:00:00Z"}}
+        text = rs.entry_text(entry)
+        self.assertEqual(text, "ops_request_failed\nTypeError")
+        self.assertEqual(rs.log_pattern(text, "ERROR", "ops"), "ERROR:ops:ops_request_failed")
+        self.assertIn('jsonPayload.event:"ops_request_failed"', rs.message_match("ops_request_failed"))
+        # A message still wins over the event.
+        self.assertEqual(rs.entry_text({"jsonPayload": {"message": "boom", "event": "x_failed"}}), "boom")
+        # A reason alone is no site.
+        self.assertEqual(rs.entry_text({"jsonPayload": {"reason": "TypeError"}}), "")
+
     def test_structured_console_error_keeps_its_source(self) -> None:
         """A dynamic database error retains the literal prefix used to find its handler."""
         text = rs.entry_text(
@@ -1801,8 +1846,25 @@ class SourceTest(unittest.TestCase):
             )
             with mock.patch.object(rs, "commit_changes", return_value={"c1": callee_change, "c2": other}):
                 rs.trace_suspects([problem], scope, token="t", repo="r", tree=tree, code=SERVICE.code)
-            self.assertTrue(problem.clear)
+            # Bare CALLEE match (score 4 < CLEAR_MIN=6) ranks #1 and warns, without auto-rolling back.
+            self.assertFalse(problem.clear)
             self.assertEqual(problem.suspects[0]["pr"], 5)
+            # Direct ORIGIN match (score 6 >= CLEAR_MIN=6) IS clear.
+            origin_change = rs.parse_change(
+                "c1",
+                [
+                    {
+                        "filename": "src/profile.ts",
+                        "patch": "@@ -2,3 +2,3 @@\n export async function loadProfile(id: string) {\n-  const data = await fetchProfile(id);\n+  const data = await fetchProfile(id.trim());\n }",
+                    }
+                ],
+                {"src/profile.ts": TS_SOURCE},
+            )
+            problem_origin = rs.Problem(kind="log", key="log:y", text="t", literals=["Failed to load profile"])
+            with mock.patch.object(rs, "commit_changes", return_value={"c1": origin_change, "c2": other}):
+                rs.trace_suspects([problem_origin], scope, token="t", repo="r", tree=tree, code=SERVICE.code)
+            self.assertTrue(problem_origin.clear)
+            self.assertEqual(problem_origin.suspects[0]["pr"], 5)
 
     def test_adds_line_is_not_clear(self) -> None:
         """Adds line is not clear."""
@@ -2954,6 +3016,38 @@ class LightTest(unittest.TestCase):
             rl.rollback_command(service, record),
             f"gcloud builds triggers run demo-sync --region=us-central1 --project=orbit-search --sha={PREVIOUS}",
         )
+
+    def test_import_check_ignores_files_the_release_removed(self) -> None:
+        """A FileNotFoundError for the failing file itself means the sync deleted it: not a new failure."""
+        service = rl.parse_light(light_data("composer"))
+        record = {"previous_snapshot": {"composer/import_errors": {"errors": {}}}}
+        gone = "FileNotFoundError: [Errno 2] No such file or directory: '/home/airflow/gcs/dags/orbit/old_dag.py'"
+        after = {"composer/import_errors": {"errors": {"orbit/old_dag.py": gone}}}
+        check = rl.check_import_errors(service, record, after)
+        self.assertEqual(check.status, "passed")
+        self.assertIn("orbit/old_dag.py: removed by this release (ignored)", check.details)
+        # A FileNotFoundError about some other file is still a real import failure.
+        other = "FileNotFoundError: [Errno 2] No such file or directory: '/home/airflow/gcs/data/config.json'"
+        after = {"composer/import_errors": {"errors": {"orbit/new_dag.py": other}}}
+        self.assertEqual(rl.check_import_errors(service, record, after).status, "failed")
+        # A missing file whose path only contains the DAG's name is a different file: still a failure.
+        lookalike = "FileNotFoundError: [Errno 2] No such file or directory: '/home/airflow/gcs/data/orbit/job.py.bak'"
+        after = {"composer/import_errors": {"errors": {"orbit/job.py": lookalike}}}
+        self.assertEqual(rl.check_import_errors(service, record, after).status, "failed")
+        # An absolute filename must match exactly.
+        absolute = "/home/airflow/gcs/dags/orbit/old_dag.py"
+        after = {"composer/import_errors": {"errors": {absolute: gone}}}
+        self.assertEqual(rl.check_import_errors(service, record, after).status, "passed")
+
+    def test_light_failed_exit_is_red_without_automatic_rollback(self) -> None:
+        """As release_verify.failed_exit: green only when a rollback build carries the failure."""
+        check_only = rl.parse_light(light_data("cloud_run"))
+        full = dataclasses.replace(check_only, tier="full")
+        self.assertFalse(check_only.auto_rollback)
+        self.assertTrue(full.auto_rollback)
+        self.assertEqual(rl.failed_exit(check_only, True), rv.EXIT_FAILED)
+        self.assertEqual(rl.failed_exit(full, True), rv.EXIT_OK)
+        self.assertEqual(rl.failed_exit(full, False), rv.EXIT_FAILED)
 
     def test_import_check_skips_without_api(self) -> None:
         """Import check skips without api."""
@@ -5809,7 +5903,8 @@ class LateFailedReceiptAndRecoveryTest(unittest.TestCase):
                     mock.patch.object(rl, "on_failed") as on_failed,
                     mock.patch.object(rr, "post_slack", return_value=True) as slack,
                 ):
-                    self.assertEqual(rl.cmd_watch(args, service, store, mock.Mock()), rv.EXIT_OK)
+                    # Tier check_only: no rollback build carries the failure, so the watch ends red.
+                    self.assertEqual(rl.cmd_watch(args, service, store, mock.Mock()), rv.EXIT_FAILED)
                 evaluate.assert_called_once()
                 on_failed.assert_called_once()
                 self.assertEqual(on_failed.call_args[0][2]["verdict"]["status"], "failed")
@@ -5853,7 +5948,8 @@ class LateFailedReceiptAndRecoveryTest(unittest.TestCase):
                 mock.patch.object(rl, "on_failed") as on_failed,
                 mock.patch.object(rr, "post_slack", return_value=True) as slack,
             ):
-                self.assertEqual(rl.cmd_watch(args, service, store, mock.Mock()), rv.EXIT_OK)
+                # Tier check_only: the watch itself carries the failure.
+                self.assertEqual(rl.cmd_watch(args, service, store, mock.Mock()), rv.EXIT_FAILED)
             on_failed.assert_called_once()
             self.assertEqual(on_failed.call_args[0][2]["verdict"]["status"], "failed")
             self.assertFalse([call for call in slack.call_args_list if "passed" in str(call)])
@@ -6300,6 +6396,427 @@ class DescribeTest(unittest.TestCase):
         self.assertEqual(rr.describe(bare), {})
         target = rc.deploy_target("gke", project="", region="r", workload=("", "w"))
         self.assertEqual(target, (("platform", "gke"), ("region", "r"), ("workload", "w")))
+
+
+class TestK8sWindowRunner(unittest.TestCase):
+    """Spot K8s Job watch-window runner replaces sleeping Cloud Build VMs."""
+
+    def test_schedule_k8s_window_job_uploads_tarball_and_applies_spot_job(self) -> None:
+        calls: list[list[str]] = []
+        captured_manifest: dict[str, object] = {}
+
+        def fake_run(args: list[str], timeout: float = 120, env: dict[str, str] | None = None) -> str:
+            calls.append(list(args))
+            if args[:1] == ["kubectl"] and "-f" in args:
+                manifest_file = Path(args[args.index("-f") + 1])
+                captured_manifest.update(json.loads(manifest_file.read_text(encoding="utf-8")))
+            return ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            (src / "release").mkdir(parents=True)
+            (src / "release" / "release_verify.py").write_text("# stub\n", encoding="utf-8")
+            with mock.patch.object(rr, "run_command", side_effect=fake_run):
+                job_id, url = rv.schedule_k8s_window_job(
+                    service_name="deep-search",
+                    project="orbit-search",
+                    region="us-central1",
+                    source_dir=src,
+                    store_uri="gs://orbit-search-release-records/deep-search/prod",
+                    release_id="20261130T230000Z-abc123456",
+                    watch_args=[
+                        "python3",
+                        "release/release_verify.py",
+                        "watch",
+                        "--release-id",
+                        "20261130T230000Z-abc123456",
+                    ],
+                    k8s_cluster="prod-std",
+                    target_cluster="prod",
+                    slack_disabled=False,
+                    auto_rollback=True,
+                )
+
+        self.assertTrue(job_id.startswith("k8s-job/rv-deep-search-"))
+        self.assertIn("/kubernetes/job/us-central1/prod-std/release-verify/rv-deep-search-", url)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(calls[0][:3], ["gcloud", "storage", "cp"])
+        self.assertEqual(
+            calls[0][4],
+            "gs://orbit-search-release-records/_window-sources/deep-search/20261130T230000Z-abc123456.tgz",
+        )
+        self.assertEqual(calls[1][:4], ["gcloud", "container", "clusters", "get-credentials"])
+        self.assertEqual(calls[1][4], "prod-std")
+        self.assertEqual(calls[2][:4], ["kubectl", "--kubeconfig", calls[2][2], "get"])
+        self.assertIn("--ignore-not-found", calls[2])
+        self.assertEqual(calls[3][:4], ["kubectl", "--kubeconfig", calls[3][2], "create"])
+        spec = captured_manifest["spec"]["template"]["spec"]  # type: ignore[index]
+        self.assertEqual(spec["nodeSelector"], {"orbit.io/tier": "spot"})
+        self.assertEqual(spec["serviceAccountName"], "release-verify")
+        self.assertEqual(spec["containers"][0]["resources"]["requests"], {"cpu": "50m", "memory": "256Mi"})
+        self.assertIn("release/release_verify.py watch", spec["containers"][0]["command"][2])
+        self.assertIn("slack-webhook-workspace-orbit", spec["containers"][0]["command"][2])
+
+    def test_schedule_k8s_window_job_preserves_running_job_and_replaces_failed_job(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            (src / "release").mkdir(parents=True)
+            (src / "release" / "release_verify.py").write_text("# stub\n", encoding="utf-8")
+
+            # Active job: preserved, neither deleted nor recreated.
+            active_calls: list[list[str]] = []
+
+            def fake_active(args: list[str], timeout: float = 120, env: dict[str, str] | None = None) -> str:
+                active_calls.append(list(args))
+                if args[:1] == ["kubectl"] and "get" in args:
+                    return json.dumps({"status": {"active": 1, "conditions": []}})
+                return ""
+
+            with mock.patch.object(rr, "run_command", side_effect=fake_active):
+                rv.schedule_k8s_window_job(
+                    service_name="deep-search",
+                    project="orbit-search",
+                    region="us-central1",
+                    source_dir=src,
+                    store_uri="gs://orbit-search-release-records/deep-search/prod",
+                    release_id="20261130T230000Z-abc123456",
+                    watch_args=["python3", "release/release_verify.py", "watch"],
+                    k8s_cluster="prod-std",
+                )
+            self.assertEqual([c[3] for c in active_calls if c[0] == "kubectl"], ["get"])
+
+            # Failed job: deleted and recreated cleanly.
+            failed_calls: list[list[str]] = []
+
+            def fake_failed(args: list[str], timeout: float = 120, env: dict[str, str] | None = None) -> str:
+                failed_calls.append(list(args))
+                if args[:1] == ["kubectl"] and "get" in args:
+                    return json.dumps({"status": {"conditions": [{"type": "Failed", "status": "True"}]}})
+                return ""
+
+            with mock.patch.object(rr, "run_command", side_effect=fake_failed):
+                rv.schedule_k8s_window_job(
+                    service_name="deep-search",
+                    project="orbit-search",
+                    region="us-central1",
+                    source_dir=src,
+                    store_uri="gs://orbit-search-release-records/deep-search/prod",
+                    release_id="20261130T230000Z-abc123456",
+                    watch_args=["python3", "release/release_verify.py", "watch"],
+                    k8s_cluster="prod-std",
+                )
+            self.assertEqual([c[3] for c in failed_calls if c[0] == "kubectl"], ["get", "delete", "create"])
+
+    def test_light_cmd_schedule_window_builds_valid_watch_args(self) -> None:
+        service = rl.parse_light(light_data("cloud_run"))
+        captured_watch_args: list[str] = []
+
+        def fake_schedule(**kwargs: object) -> tuple[str, str]:
+            captured_watch_args.extend(kwargs["watch_args"])  # type: ignore[arg-type]
+            return "k8s-job/rv-demo-1234567890ab", "https://console.cloud.google.com/kubernetes/job/test"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            record = _record(followup={})
+            _save(store, record)
+            args = argparse.Namespace(
+                source_dir=str(Path(tmp) / "src"),
+                release_id=record["release_id"],
+                no_slack=True,
+                k8s_cluster="prod-std",
+            )
+            with (
+                mock.patch.object(rl, "window_sources", return_value=[]),
+                mock.patch.object(rv, "schedule_k8s_window_job", side_effect=fake_schedule),
+            ):
+                rc_code = rl.cmd_schedule_window(args, service, store, mock.Mock())
+
+        self.assertEqual(rc_code, 0)
+        self.assertNotIn("--max-window-minutes", captured_watch_args)
+        # Confirm the generated watch command parses cleanly through release_light.main().
+        parsed_args: list[argparse.Namespace] = []
+
+        def fake_cmd_watch(parsed: argparse.Namespace, *_args: object) -> int:
+            parsed_args.append(parsed)
+            return 0
+
+        with (
+            mock.patch.object(rl, "load_light", return_value=service),
+            mock.patch.object(rl, "open_store", return_value=store),
+            mock.patch.object(rl, "cmd_watch", side_effect=fake_cmd_watch),
+        ):
+            self.assertEqual(rl.main(captured_watch_args[2:]), 0)
+        self.assertEqual(len(parsed_args), 1)
+        self.assertEqual(parsed_args[0].command, "watch")
+        self.assertEqual(parsed_args[0].service, service.name)
+        self.assertEqual(parsed_args[0].release_id, record["release_id"])
+
+    def test_job_name_is_dns_1123_safe_and_bounded(self) -> None:
+        name = rv._k8s_window_job_name("Very_Long_Service_Name_With_Caps_1234567890_Extra", "20261130T230000Z-abc")
+        self.assertLessEqual(len(name), 63)
+        self.assertRegex(name, r"^[a-z0-9][a-z0-9-]*[a-z0-9]$")
+
+
+class AutoRollbackHardeningTest(unittest.TestCase):
+    def test_value_metric_defaults_percentile_and_warn_only(self) -> None:
+        """p95 value metrics default to percentile aggregation and warn_only (no auto-rollback)."""
+        svc = rc.parse_service(service_data())
+        p95 = next(m for m in svc.metrics if m.name == "http_p95_seconds")
+        err = next(m for m in svc.metrics if m.name == "http_error_rate")
+        self.assertEqual(p95.value_aggregator, "percentile")
+        self.assertFalse(p95.auto_rollback)
+        self.assertTrue(err.auto_rollback)
+
+        class FakeDD:
+            def scalar(self, query, aggregator, start, end):
+                if "latency" in query:
+                    return {"*": 5.0 if start == WINDOW[0] else 0.5}
+                if "hits" in query:
+                    return {"*": 500.0}
+                return {"*": 0.0}
+
+        with (
+            mock.patch.object(rv, "hourly_values", return_value={"http_p95_seconds": {"demo": [0.5, 0.5, 0.5, 0.5]}}),
+            mock.patch.object(rv, "runtime_change", return_value=(True, "changes src/app.ts")),
+        ):
+            findings = rv.judge_metrics(svc, FakeDD(), _record(), BASELINE, WINDOW, token="t")
+        p95_finding = next(f for f in findings if f.metric == "http_p95_seconds")
+        self.assertEqual(p95_finding.status, "warn_only")
+
+    def test_warmup_minutes_skips_cold_start(self) -> None:
+        """A metric with warmup_minutes skips the initial minutes of the candidate window."""
+        data = service_data()
+        data["verify"]["metrics"][1]["warmup_minutes"] = 15
+        svc = rc.parse_service(data)
+        p95 = next(m for m in svc.metrics if m.name == "http_p95_seconds")
+        calls: list[tuple[datetime, datetime]] = []
+
+        class FakeDD:
+            def scalar(self, query, aggregator, start, end):
+                calls.append((start, end))
+                return {"*": 1.0}
+
+        short_window = (WINDOW[0], WINDOW[0] + timedelta(minutes=15))
+        self.assertEqual(rv._candidate_metric_values(FakeDD(), p95, short_window), {})
+        self.assertEqual(calls, [])
+        long_window = (WINDOW[0], WINDOW[0] + timedelta(minutes=60))
+        rv._candidate_metric_values(FakeDD(), p95, long_window)
+        self.assertEqual(calls[0], (WINDOW[0] + timedelta(minutes=15), WINDOW[0] + timedelta(minutes=60)))
+
+    def test_check_http_pod_ignores_evicted_pod(self) -> None:
+        """A pod evicted/terminating mid-probe does not fail check_http_pod while another pod answers 200."""
+        pod_ok = _pod("prod-demo-ok", "rs1", "app", DIGEST_A)
+        pod_bad = _pod("prod-demo-bad", "rs1", "app", DIGEST_A)
+        pod_evicted = {
+            **pod_bad,
+            "metadata": {**pod_bad["metadata"], "deletionTimestamp": "2026-10-21T10:01:00Z"},
+        }
+        live_calls = [[pod_ok, pod_bad], [pod_ok, pod_evicted]]
+
+        def fake_pod_get(ns, name, port, path):
+            if name == "prod-demo-bad":
+                raise TimeoutError("timed out")
+            return 200, b"ok"
+
+        clients = rr.Clients(env=PROD, runner=lambda *_a, **_k: "")
+        check = {"type": "http_pod", "name": "health", "deployment": "prod-demo", "port": 3000, "path": "/healthz"}
+        with mock.patch.object(rr, "live_pods", side_effect=live_calls):
+            result = rv.check_http_pod(clients, check, fake_pod_get, sleep=lambda _s: None)
+        self.assertEqual(result.status, "passed")
+        self.assertTrue(any("evicted or terminating" in line for line in result.details))
+
+    def test_resolve_target_skips_failed_previous_release(self) -> None:
+        """resolve_target('previous') walks past failed/rolled-back releases to the last healthy release."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            good = _record(
+                release_id="20261021T080000Z-111111111",
+                commit="1" * 40,
+                status="deployed",
+                verdict={"status": "passed"},
+                images={"app": f"{REPO}@sha256:{'1' * 64}"},
+            )
+            bad = _record(
+                release_id="20261021T090000Z-222222222",
+                commit="2" * 40,
+                status="deployed",
+                verdict={"status": "failed"},
+                images={"app": f"{REPO}@sha256:{'2' * 64}"},
+                previous={
+                    "release_id": good["release_id"],
+                    "commit": good["commit"],
+                    "images": good["images"],
+                    "workloads": {},
+                },
+            )
+            latest = _record(
+                release_id="20261021T100000Z-333333333",
+                commit="3" * 40,
+                status="deployed",
+                verdict={"status": "failed"},
+                images={"app": f"{REPO}@sha256:{'3' * 64}"},
+                previous={
+                    "release_id": bad["release_id"],
+                    "commit": bad["commit"],
+                    "images": bad["images"],
+                    "workloads": {},
+                },
+            )
+            _save(store, good)
+            _save(store, bad)
+            _save(store, latest)
+            rr.point_latest(store, latest)
+            _, target = rb.resolve_target(store, "previous")
+            self.assertEqual(target["release_id"], good["release_id"])
+            self.assertEqual(target["commit"], good["commit"])
+
+    def test_auto_rollback_blocked_by_trailer_paths_and_manifests(self) -> None:
+        """No-auto-rollback trailer, forward_only_paths, and k8/-only diffs skip rollback and hold."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            rec = _record(commits=[{"sha": "a" * 40, "title": "Migration [no-auto-rollback]", "pr": 10}])
+            _save(store, rec)
+            why = rv.auto_rollback_block_reason(SERVICE, store, rec, token=None)
+            self.assertIsNotNone(why)
+            self.assertIn("forward-only", why or "")
+
+            # k8/-only manifest diff on GKE blocks image-only auto-rollback
+            plain = _record(
+                release_id="20261021T110000Z-bbbbbbbbb",
+                commits=[{"sha": "a" * 40, "title": "Bump replicas", "pr": 11}],
+            )
+            compare_k8 = {
+                "commits": [{"sha": "a" * 40, "commit": {"message": "Bump replicas"}}],
+                "files": [{"filename": "k8/prod-deployment.yaml", "patch": "@@ -1 +1 @@\n-replicas: 2\n+replicas: 4"}],
+            }
+            with mock.patch.object(rr, "github_json", return_value=compare_k8):
+                why_k8 = rv.auto_rollback_block_reason(SERVICE, store, plain, token="t")
+            self.assertIsNotNone(why_k8)
+            self.assertIn("manifest-only", why_k8 or "")
+
+            # forward_only_paths match blocks auto-rollback and writes forward_only_hold
+            svc_fw = rc.parse_service(service_data(forward_only_paths=["db/migrations/"]))
+            compare_mig = {
+                "commits": [{"sha": "a" * 40, "commit": {"message": "Add column"}}],
+                "files": [
+                    {"filename": "db/migrations/001.sql", "patch": "+ALTER TABLE x ADD y INT;"},
+                    {"filename": "src/app.ts", "patch": "+export const x = 1;"},
+                ],
+            }
+            _save(store, plain)
+            with (
+                mock.patch.dict(os.environ, {"RELEASE_AUTO_ROLLBACK": "1"}),
+                mock.patch.object(rr, "github_json", return_value=compare_mig),
+                mock.patch.object(rv, "start_rollback") as start_rb,
+                mock.patch.object(rr, "post_status", return_value=True),
+            ):
+                rv.on_failure(svc_fw, store, plain, token="t")
+            start_rb.assert_not_called()
+            saved = rr.read_record(store, plain["release_id"])
+            self.assertEqual(saved["promote_hold"]["status"], "held")
+            self.assertTrue(saved["promote_hold"]["forward_only"])
+            self.assertEqual(saved["auto_rollback"]["status"], "skipped")
+
+    def test_check_http_pod_fails_when_zero_pods_passed_even_if_evicted(self) -> None:
+        """If every probed pod returns 500 and is later evicted, passed==0 so the check must still fail."""
+        live = [
+            {
+                "metadata": {"name": "demo-a"},
+                "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
+            }
+        ]
+        evicted = [
+            {
+                "metadata": {"name": "demo-a", "deletionTimestamp": "2026-10-21T10:00:05Z"},
+                "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "False"}]},
+            }
+        ]
+        clients = rr.Clients(env=SERVICE.prod)
+        with mock.patch.object(rr, "live_pods", side_effect=[live, evicted]):
+            check = rv.check_http_pod(
+                clients,
+                {
+                    "name": "health",
+                    "deployment": SERVICE.prod.deployments[0].name,
+                    "port": 8080,
+                    "path": "/health",
+                    "status": 200,
+                },
+                pod_get=lambda ns, pod, port, path: (500, b"boom"),
+                sleep=lambda _: None,
+            )
+        self.assertEqual(check.status, "failed")
+
+    def test_auto_rollback_checks_full_safe_target_range_and_fails_closed(self) -> None:
+        """Safety check resolves safe_previous_target across skipped failed releases and fails closed on errors."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _store(tmp)
+            good = _record(
+                release_id="20261021T080000Z-111111111",
+                commit="1" * 40,
+                status="deployed",
+                verdict={"status": "passed"},
+            )
+            bad = _record(
+                release_id="20261021T090000Z-222222222",
+                commit="2" * 40,
+                status="deployed",
+                verdict={"status": "failed"},
+                commits=[{"sha": "2" * 40, "title": "Migration", "message": "Migration\n\nNo-auto-rollback: schema"}],
+                previous={"release_id": good["release_id"], "commit": good["commit"], "images": {}, "workloads": {}},
+            )
+            latest = _record(
+                release_id="20261021T100000Z-333333333",
+                commit="3" * 40,
+                status="deployed",
+                verdict={"status": "failed"},
+                commits=[{"sha": "3" * 40, "title": "Normal change"}],
+                previous={"release_id": bad["release_id"], "commit": bad["commit"], "images": {}, "workloads": {}},
+            )
+            _save(store, good)
+            _save(store, bad)
+            _save(store, latest)
+            # Local walk catches skipped release B's trailer without even needing GitHub.
+            why_skipped = rv.auto_rollback_block_reason(SERVICE, store, latest, token=None)
+            self.assertIsNotNone(why_skipped)
+            self.assertIn("forward-only", why_skipped or "")
+
+            # Without local trailer, GitHub compare must span good..latest (1111...3333), not bad..latest.
+            bad_no_msg = {**bad, "commits": [{"sha": "2" * 40, "title": "Migration"}]}
+            rr.create_record(store, bad_no_msg, "test", replace=True)
+            seen_urls: list[str] = []
+
+            def fake_compare(path: str, token: str) -> dict:
+                seen_urls.append(path)
+                return {
+                    "commits": [{"sha": "2" * 40, "commit": {"message": "Migration\n\nNo-auto-rollback: schema"}}],
+                    "files": [{"filename": "src/a.py"}],
+                }
+
+            with mock.patch.object(rr, "github_json", side_effect=fake_compare):
+                why_range = rv.auto_rollback_block_reason(SERVICE, store, latest, token="tok")
+            self.assertIn(f"{good['commit']}...{latest['commit']}", seen_urls[0])
+            self.assertIn("forward-only", why_range or "")
+
+            # Fail closed when token is missing under require_verified=True.
+            why_notok = rv.auto_rollback_block_reason(SERVICE, store, latest, token=None, require_verified=True)
+            self.assertIn("GitHub token unavailable", why_notok or "")
+
+            # Fail closed when GitHub compare raises GuardError.
+            with mock.patch.object(rr, "github_json", side_effect=rv.GuardError("503")):
+                why_err = rv.auto_rollback_block_reason(SERVICE, store, latest, token="tok")
+            self.assertIn("GitHub compare failed", why_err or "")
+
+            # Fail closed when forward_only_paths is configured and file list hits 300 truncation cap.
+            svc_fw = rc.parse_service(service_data(forward_only_paths=["db/migrations/"]))
+            truncated = {
+                "commits": [{"sha": "3" * 40, "commit": {"message": "Big PR"}}],
+                "total_commits": 1,
+                "files": [{"filename": f"src/f{i}.py"} for i in range(300)],
+            }
+            with mock.patch.object(rr, "github_json", return_value=truncated):
+                why_trunc = rv.auto_rollback_block_reason(svc_fw, store, latest, token="tok")
+            self.assertIn("truncated at 300 files", why_trunc or "")
 
 
 if __name__ == "__main__":

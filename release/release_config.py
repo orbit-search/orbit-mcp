@@ -142,6 +142,10 @@ class Metric:
     # The queries can be grouped by the Datadog `version` tag (DD_VERSION is the commit): an exceeded
     # rate is then compared with the other versions that served in the same window.
     versioned: bool = False
+    # Minutes after deploy_finished to skip before reading candidate values (avoids cold-start spikes).
+    warmup_minutes: int = 0
+    # Whether an exceeded finding triggers automatic rollback (False = warning only; default False for value metrics).
+    auto_rollback: bool = True
 
 
 @dataclass(frozen=True)
@@ -210,6 +214,8 @@ class Service:
     code: Code
     dashboard: str = ""
     path: Path | None = None
+    # Repository path prefixes whose changes are forward-only (hold on failure, never auto-rollback).
+    forward_only_paths: tuple[str, ...] = ()
 
     @property
     def prod(self) -> Environment:
@@ -459,12 +465,21 @@ def parse_service(data: dict, path: Path | None = None) -> Service:
             denominator=str(item.get("denominator") or ""),
             value=str(item.get("value") or ""),
             samples=str(item.get("samples") or ""),
-            value_aggregator=str(item.get("value_aggregator") or "avg"),
+            value_aggregator=str(
+                item.get("value_aggregator")
+                or (
+                    "percentile"
+                    if item.get("kind") == "value" and re.match(r"^p\d+:", str(item.get("value") or ""))
+                    else "avg"
+                )
+            ),
             value_ms=bool(item.get("value_ms")),
             spread=bool(item.get("spread")),
             judged=bool(item.get("judged")),
             unit=str(item.get("unit") or ("rate" if item.get("kind") == "rate" else "s")),
             versioned=bool(item.get("versioned")),
+            warmup_minutes=int(item.get("warmup_minutes") or 0),
+            auto_rollback=(bool(item["auto_rollback"]) if "auto_rollback" in item else item.get("kind") != "value"),
         )
         for item in verify.get("metrics") or []
     )
@@ -517,6 +532,7 @@ def parse_service(data: dict, path: Path | None = None) -> Service:
         code=code,
         dashboard=str(data.get("dashboard") or ""),
         path=path,
+        forward_only_paths=tuple(verify.get("forward_only_paths") or data.get("forward_only_paths") or ()),
     )
 
 

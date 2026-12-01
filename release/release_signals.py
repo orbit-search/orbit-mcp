@@ -95,7 +95,9 @@ ROLLOUT_FAILURE_TYPES = frozenset({"cancelled", "canceled"})
 ET_MIN_COUNT = 5
 
 # A suspect is clear when its score is at least CLEAR_MIN and CLEAR_MARGIN above the next PR.
-CLEAR_MIN = 4
+# Require >= 6 (e.g. direct ORIGIN=6, or LITERAL/CALLEE=4 + SAME_FILE=2) so a bare callee name
+# collision alone (CALLEE=4, no import resolution) warns instead of triggering automatic rollback.
+CLEAR_MIN = 6
 CLEAR_MARGIN = 2
 
 DATADOG_APP = "https://app.datadoghq.com"
@@ -576,7 +578,8 @@ def log_filter(env: rc.Environment, containers: tuple[str, ...]) -> str:
 
 # The fields that hold the message of a JSON log line, in order. entry_text() reads them and the
 # baseline search (message_match) searches every one, so a known line is found wherever it sits.
-MESSAGE_FIELDS = ("message", "msg", "error", "err")
+# "event" last: services that log one JSON object per line name the line by its event (w-agent).
+MESSAGE_FIELDS = ("message", "msg", "error", "err", "event")
 
 
 def entry_text(entry: dict) -> str:
@@ -609,6 +612,9 @@ def entry_text(entry: dict) -> str:
         error = payload.get(key)
         if isinstance(error, dict) and isinstance(error.get("stack"), str):
             parts.append(error["stack"])
+    # The cause of an event line, kept as context after it (a "reason" is never a site of its own).
+    if isinstance(payload.get("reason"), str) and payload["reason"].strip():
+        parts.append(payload["reason"])
     request = payload.get("request")
     if isinstance(request, dict):
         route = " ".join(request[key] for key in ("method", "path") if isinstance(request.get(key), str))
