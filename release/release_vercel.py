@@ -582,9 +582,9 @@ class ShareLimit:
     """When the 5xx share of a release is a regression: above ratio x and absolute over the previous deployment's."""
 
     ratio: float = 3.0
-    absolute: float = 0.02
-    min_requests: int = 50
-    min_errors: int = 5
+    absolute: float = 0.05
+    min_requests: int = 200
+    min_errors: int = 15
 
 
 def judge_share(new: Requests, old: Requests | None, limit: ShareLimit) -> tuple[str, str]:

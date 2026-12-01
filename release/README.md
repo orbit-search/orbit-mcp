@@ -17,7 +17,7 @@ The repo owns only `release/services/<service>.json` and the build files that
 |---|---|---|---|
 | `full` | A merge deploys dev; dev verify gates; the dev build starts the prod build, which promotes the dev digest (Cloud Run: the dev revisions; Composer: the dev candidate folder). | Smoke checks after the deploy, watch window at +15 and +60 min. | Rolls back on its own; promotes hold. |
 | `check_rollback` | The prod build of a merge deploys (no dev stage), after single flight and the freeze and hold gate. | Same. | Rolls back on its own; deploys hold. |
-| `check_only` | Same as `check_rollback`. | Same. | A red "release failed" line on the ops board and in the build log, with the fix prompt; a human rolls back. |
+| `check_only` | Same as `check_rollback`. | Same. | A red "release failed" line on the ops board and in the build log, with the fix prompt, and the watch build ends red (no rollback build carries the failure); a human rolls back. |
 
 ## Status lines
 
@@ -130,7 +130,8 @@ settles as posted and no other caller waits; a claim older than two minutes (its
   `versioned` (rate metrics only): the queries can also be grouped by the Datadog
   `version` tag (the service sets DD_VERSION to the commit), so an exceeded rate is
   compared with the other versions that served in the same window.
-- `verify.signals`: `log_containers` (Cloud Logging new error lines), `monitors` (a
+- `verify.signals`: `log_containers` (Cloud Logging new error lines: the text payload, else the JSON
+  payload's `message`, `msg`, `error`, `err` or `event`, with a `reason` as context), `monitors` (a
   Datadog event query), `error_tracking` (APM services), `datadog_env`,
   `failure_series` (`failures` and `all` count queries grouped by `fields`, `min_new`).
 - `code`: which paths are runtime source (`source_prefixes`, `extensions`), tests,

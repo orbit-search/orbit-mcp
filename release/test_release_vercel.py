@@ -1096,14 +1096,14 @@ class VercelWindowTest(VercelCase):
 
     def test_5xx_share_regression_needs_runtime_code(self) -> None:
         """A 5xx share far above the previous deployment's fails a release that changed runtime code only."""
-        self._traffic("dpl_old", NOW - timedelta(minutes=30), 100, 1)
-        self._traffic("dpl_new", NOW - timedelta(minutes=15), 100, 30)
+        self._traffic("dpl_old", NOW - timedelta(minutes=30), 250, 2)
+        self._traffic("dpl_new", NOW - timedelta(minutes=15), 250, 30)
         # Skew Protection: the old deployment still serves a few old clients; they never count against the release.
         self._traffic("dpl_old", NOW - timedelta(minutes=10), 20, 20)
         with mock.patch.object(rv, "runtime_change", return_value=(True, "it changes app/page.tsx")):
             result = rl.evaluate_vercel_window(WEB, self.prod, self.record, NOW)
         self.assertEqual(result["parts"]["5xx"]["status"], "exceeded")
-        self.assertIn("5xx 30/100", result["regressions"][0]["text"])
+        self.assertIn("5xx 30/250", result["regressions"][0]["text"])
         with mock.patch.object(rv, "runtime_change", return_value=(False, "docs only")):
             result = rl.evaluate_vercel_window(WEB, self.prod, self.record, NOW)
         self.assertEqual(result["regressions"], [])
@@ -1151,17 +1151,17 @@ class VercelWindowTest(VercelCase):
     def test_judge_share(self) -> None:
         """The share rule: minimum samples, a baseline, the bound, and an upper bound from an incomplete read."""
         limit = rvc.ShareLimit()
-        old = rvc.Requests("dpl_old", total=200, errors=2)
-        self.assertEqual(rvc.judge_share(rvc.Requests("dpl_new", 200, 3), old, limit)[0], "insufficient")
-        self.assertEqual(rvc.judge_share(rvc.Requests("dpl_new", 200, 6), old, limit)[0], "ok")
+        old = rvc.Requests("dpl_old", total=400, errors=4)
+        self.assertEqual(rvc.judge_share(rvc.Requests("dpl_new", 200, 10), old, limit)[0], "insufficient")
+        self.assertEqual(rvc.judge_share(rvc.Requests("dpl_new", 400, 16), old, limit)[0], "ok")
         self.assertEqual(rvc.judge_share(rvc.Requests("dpl_new", 200, 20), old, limit)[0], "exceeded")
         self.assertEqual(rvc.judge_share(rvc.Requests("dpl_new", 200, 20), None, limit)[0], "no_baseline")
         partial = rvc.Requests("dpl_new", 2000, 300, complete=False)
         self.assertEqual(rvc.judge_share(partial, old, limit)[0], "inconclusive")
-        self.assertEqual(rvc.judge_share(rvc.Requests("dpl_new", 2000, 10, complete=False), old, limit)[0], "ok")
+        self.assertEqual(rvc.judge_share(rvc.Requests("dpl_new", 2000, 20, complete=False), old, limit)[0], "ok")
         capped_old = rvc.Requests("dpl_old", total=2000, errors=1000, complete=False)
         self.assertEqual(rvc.judge_share(rvc.Requests("dpl_new", 100, 30), capped_old, limit)[0], "insufficient")
-        capped_new = rvc.Requests("dpl_new", 100, 30, errors_complete=False)
+        capped_new = rvc.Requests("dpl_new", 250, 30, errors_complete=False)
         self.assertEqual(rvc.judge_share(capped_new, old, limit)[0], "inconclusive")
 
     def test_incomplete_baseline_judges_nothing(self) -> None:

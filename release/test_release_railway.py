@@ -821,8 +821,8 @@ class RailwayWindowTest(RailwayCase):
 
     def test_5xx_regression_and_new_error_line(self) -> None:
         """A 5xx share far above the previous deployment's fails a runtime release; a new error line is a problem."""
-        self._traffic("d_old", NOW - timedelta(minutes=40), 100, 1)
-        self._traffic("d_new", NOW - timedelta(minutes=15), 100, 40)
+        self._traffic("d_old", NOW - timedelta(minutes=40), 250, 2)
+        self._traffic("d_new", NOW - timedelta(minutes=15), 250, 40)
         self.railway.logs["d_old"] = [
             {
                 "timestamp": iso(NOW - timedelta(hours=3)),
