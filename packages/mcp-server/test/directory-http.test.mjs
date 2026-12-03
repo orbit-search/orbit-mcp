@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { SignJWT, createLocalJWKSet, exportJWK, generateKeyPair } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -157,6 +157,70 @@ test("directory tools enforce request-local scopes and route all 38 operations t
     scopes = undefined;
     await transport.terminateSession(); await client.close();
     listener.closeAllConnections(); upstream.closeAllConnections();
+    await Promise.all([new Promise(resolve => listener.close(resolve)), new Promise(resolve => upstream.close(resolve))]);
+    if (savedHost === undefined) delete process.env.ORBIT_API_URL; else process.env.ORBIT_API_URL = savedHost;
+  }
+});
+
+test("directory HTTP transport accepts ML-DSA-65 delegation headers end-to-end", async (t) => {
+  let mldsa;
+  try {
+    mldsa = generateKeyPairSync("ml-dsa-65");
+  } catch {
+    if (Number(process.versions.node.split(".")[0]) >= 24) throw new Error("Node 24+ must support ml-dsa-65");
+    t.skip("ML-DSA-65 requires Node 24+ (OpenSSL 3.5+)");
+    return;
+  }
+  const requests = [];
+  const upstream = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    requests.push({ url: req.url, method: req.method, headers: req.headers, body });
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ status: "success", payload: { organizations: [] } }));
+  }).listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const savedHost = process.env.ORBIT_API_URL;
+  process.env.ORBIT_API_URL = `http://127.0.0.1:${upstream.address().port}`;
+  const jwks = { keys: [{ ...mldsa.publicKey.export({ format: "jwk" }), kid: "pq-http-fixture", use: "sig" }] };
+  const app = createHttpApp((token, request) => verifyDirectoryDelegation(token, request, jwks));
+  const listener = app.listen(0, "127.0.0.1");
+  await once(listener, "listening");
+  const url = new URL(`http://127.0.0.1:${listener.address().port}/mcp`);
+  const hash = value => createHash("sha256").update(value).digest("base64url");
+  let headerLength = 0;
+  const client = new Client({ name: "directory-http-pq", version: "1" });
+  const transport = new StreamableHTTPClientTransport(url, {
+    requestInit: { headers: { Authorization: "Bearer sk_orb_pq_http" } },
+    fetch: async (input, init) => {
+      const headers = new Headers(init?.headers);
+      const now = Math.floor(Date.now() / 1000);
+      const encodedHeader = Buffer.from(JSON.stringify({ alg: "ML-DSA-65", kid: "pq-http-fixture", typ: "orbit-mcp-delegation+jwt" })).toString("base64url");
+      const encodedPayload = Buffer.from(JSON.stringify({
+        iss: "https://api.orbitsearch.com/mcp-auth", aud: "https://orbit-mcp-k7iyipqilq-uc.a.run.app/mcp",
+        iat: now, exp: now + 30, user_token: "synthetic-pq-user-token", user_expires_at: Date.now() + 3600000,
+        scopes: ["directories.read"], app_id: "pq-http-app", api_key_hash: hash("sk_orb_pq_http"),
+        method: init?.method || "GET", body_hash: hash(init?.body || ""), mcp_session_id: headers.get("mcp-session-id") || ""
+      })).toString("base64url");
+      const signingInput = `${encodedHeader}.${encodedPayload}`;
+      const proof = `${signingInput}.${cryptoSign(null, Buffer.from(signingInput, "ascii"), mldsa.privateKey).toString("base64url")}`;
+      headerLength = proof.length;
+      headers.set("x-orbit-mcp-delegation", proof);
+      return fetch(input, { ...init, headers });
+    }
+  });
+  try {
+    await client.connect(transport);
+    const result = await client.callTool({ name: "list_directory_organizations", arguments: {} });
+    assert.notEqual(result.isError, true);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].headers.authorization, "Bearer synthetic-pq-user-token");
+    assert.equal(requests[0].headers["app-id"], "pq-http-app");
+    assert.ok(headerLength > 4500, "ML-DSA-65 delegation header should carry full 3309-byte PQ signature");
+  } finally {
+    await transport.terminateSession();
+    await client.close();
+    listener.closeAllConnections();
+    upstream.closeAllConnections();
     await Promise.all([new Promise(resolve => listener.close(resolve)), new Promise(resolve => upstream.close(resolve))]);
     if (savedHost === undefined) delete process.env.ORBIT_API_URL; else process.env.ORBIT_API_URL = savedHost;
   }
