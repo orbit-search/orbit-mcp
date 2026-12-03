@@ -111,6 +111,7 @@ export function createRemoteDelegationJwks(
   async function fetchKeys(): Promise<DelegationJwk[]> {
     const response = await fetch(url, {
       headers: { accept: "application/json" },
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutDuration),
     });
     if (!response.ok) throw new Error("invalid_directory_delegation");

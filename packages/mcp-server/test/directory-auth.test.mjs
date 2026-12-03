@@ -204,3 +204,32 @@ test("remote delegation JWKS caches, rotates to new ML-DSA-65 keys after cooldow
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test("remote delegation JWKS rejects HTTP redirects instead of following them", async () => {
+  let targetHit = false;
+  const target = createServer((_req, res) => {
+    targetHit = true;
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ keys: [] }));
+  }).listen(0, "127.0.0.1");
+  await once(target, "listening");
+
+  const redirector = createServer((_req, res) => {
+    res.writeHead(302, { location: `http://127.0.0.1:${target.address().port}/evil-jwks.json` }).end();
+  }).listen(0, "127.0.0.1");
+  await once(redirector, "listening");
+
+  try {
+    const jwks = createRemoteDelegationJwks(
+      new URL(`http://127.0.0.1:${redirector.address().port}/.well-known/mcp-delegation-jwks.json`)
+    );
+    await assert.rejects(jwks.getKeys());
+    assert.equal(targetHit, false, "JWKS fetch must never follow redirects");
+  } finally {
+    redirector.closeAllConnections();
+    target.closeAllConnections();
+    await Promise.all([
+      new Promise(resolve => redirector.close(resolve)),
+      new Promise(resolve => target.close(resolve)),
+    ]);
+  }
+});
