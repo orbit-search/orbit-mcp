@@ -3329,6 +3329,7 @@ def cmd_schedule_window(args: argparse.Namespace, service: LightService, store: 
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
     checkpoints = " ".join(str(value) for value in service.checkpoints)
+    resolved_release_id = rr.read_record(store, args.release_id)["release_id"]
     k8s_cluster = (getattr(args, "k8s_cluster", "") or os.environ.get("RELEASE_WINDOW_K8S_CLUSTER", "")).strip()
     window_entry: dict[str, object]
     if k8s_cluster and os.environ.get("RELEASE_WINDOW_RUNNER", "").strip() != "cloud-build":
@@ -3339,7 +3340,7 @@ def cmd_schedule_window(args: argparse.Namespace, service: LightService, store: 
             service.name,
             "watch",
             "--release-id",
-            args.release_id,
+            resolved_release_id,
             "--checkpoints",
             checkpoints,
         ]
@@ -3349,7 +3350,7 @@ def cmd_schedule_window(args: argparse.Namespace, service: LightService, store: 
             region=service.region,
             source_dir=source,
             store_uri=service.store,
-            release_id=args.release_id,
+            release_id=resolved_release_id,
             watch_args=watch_args,
             k8s_cluster=k8s_cluster,
             k8s_namespace=os.environ.get("RELEASE_WINDOW_K8S_NAMESPACE", "release-verify"),
@@ -3360,7 +3361,7 @@ def cmd_schedule_window(args: argparse.Namespace, service: LightService, store: 
         window_entry = {"id": build_id, "url": build_url, "checkpoints_minutes": list(service.checkpoints)}
     else:
         substitutions = (
-            f"_SERVICE={service.name},_RELEASE_ID={args.release_id},_CHECKPOINTS={checkpoints},"
+            f"_SERVICE={service.name},_RELEASE_ID={resolved_release_id},_CHECKPOINTS={checkpoints},"
             f"_SLACK_DISABLED={'1' if args.no_slack else ''}"
         )
         if service.auto_rollback:
@@ -3384,7 +3385,7 @@ def cmd_schedule_window(args: argparse.Namespace, service: LightService, store: 
         window_entry = {"id": build_id, "checkpoints_minutes": list(service.checkpoints)}
     rr.update_record(
         store,
-        args.release_id,
+        resolved_release_id,
         lambda current: (
             current.setdefault("checks", {}).__setitem__("window_build", window_entry),
             rv.ro.merge_plan(current, list(service.checkpoints)),
