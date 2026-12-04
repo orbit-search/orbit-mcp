@@ -166,6 +166,8 @@ steps:
         python3 release/release_light.py schedule-window --release-id-file /workspace/release_id \
           || echo "schedule-window failed; the +15/+60 checks may be unchecked. Inspect checks.window_build and: gcloud builds list --region=us-central1 --project=orbit-search --filter='substitutions._RELEASE_ID=$$(cat /workspace/release_id) AND tags=orbit-mcp-release-verify' --format='table(id,status,createTime)'. Reuse a running watch or its completed checks. Submit a replacement only if no watch exists, or every matching watch has ended and required checkpoints are still unchecked. From this commit run: python3 release/release_light.py schedule-window --release-id $$(cat /workspace/release_id) --source-dir /tmp/release-verify-src" | tee -a /workspace/release_verify_unchecked >&2
         exit 0
+    env:
+      - RELEASE_WINDOW_K8S_CLUSTER=prod-std
 
   # One Slack line: promote failed, completed, or skipped (with the gate's reason).
   - name: gcr.io/cloud-builders/gcloud
