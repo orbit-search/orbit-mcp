@@ -6440,15 +6440,15 @@ class TestK8sWindowRunner(unittest.TestCase):
         self.assertTrue(job_id.startswith("k8s-job/rv-deep-search-"))
         self.assertIn("/kubernetes/job/us-central1/prod-std/release-verify/rv-deep-search-", url)
         self.assertEqual(len(calls), 4)
-        self.assertEqual(calls[0][:3], ["gcloud", "storage", "cp"])
+        self.assertEqual(calls[0][:4], ["gcloud", "container", "clusters", "get-credentials"])
+        self.assertEqual(calls[0][4], "prod-std")
+        self.assertEqual(calls[1][:4], ["kubectl", "--kubeconfig", calls[1][2], "get"])
+        self.assertIn("--ignore-not-found", calls[1])
+        self.assertEqual(calls[2][:3], ["gcloud", "storage", "cp"])
         self.assertEqual(
-            calls[0][4],
+            calls[2][4],
             "gs://orbit-search-release-records/_window-sources/deep-search/20261130T230000Z-abc123456.tgz",
         )
-        self.assertEqual(calls[1][:4], ["gcloud", "container", "clusters", "get-credentials"])
-        self.assertEqual(calls[1][4], "prod-std")
-        self.assertEqual(calls[2][:4], ["kubectl", "--kubeconfig", calls[2][2], "get"])
-        self.assertIn("--ignore-not-found", calls[2])
         self.assertEqual(calls[3][:4], ["kubectl", "--kubeconfig", calls[3][2], "create"])
         spec = captured_manifest["spec"]["template"]["spec"]  # type: ignore[index]
         self.assertEqual(spec["nodeSelector"], {"orbit.io/tier": "spot"})
@@ -6456,6 +6456,38 @@ class TestK8sWindowRunner(unittest.TestCase):
         self.assertEqual(spec["containers"][0]["resources"]["requests"], {"cpu": "50m", "memory": "256Mi"})
         self.assertIn("release/release_verify.py watch", spec["containers"][0]["command"][2])
         self.assertIn("slack-webhook-workspace-orbit", spec["containers"][0]["command"][2])
+        # Without release/release_people.json (public repos), the Job loads release-people-json from Secret Manager.
+        self.assertIn("release-people-json", spec["containers"][0]["command"][2])
+        self.assertIn("RELEASE_PEOPLE_JSON", spec["containers"][0]["command"][2])
+
+    def test_schedule_k8s_window_job_skips_people_secret_when_vendored(self) -> None:
+        captured_manifest: dict[str, object] = {}
+
+        def fake_run(args: list[str], timeout: float = 120, env: dict[str, str] | None = None) -> str:
+            if args[:1] == ["kubectl"] and "-f" in args:
+                manifest_file = Path(args[args.index("-f") + 1])
+                captured_manifest.update(json.loads(manifest_file.read_text(encoding="utf-8")))
+            return ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            (src / "release").mkdir(parents=True)
+            (src / "release" / "release_verify.py").write_text("# stub\n", encoding="utf-8")
+            (src / "release" / "release_people.json").write_text("{}\n", encoding="utf-8")
+            with mock.patch.object(rr, "run_command", side_effect=fake_run):
+                rv.schedule_k8s_window_job(
+                    service_name="orbit-ops",
+                    project="orbit-search",
+                    region="us-central1",
+                    source_dir=src,
+                    store_uri="gs://orbit-search-release-records/orbit-ops/prod",
+                    release_id="20261130T230000Z-abc123456",
+                    watch_args=["python3", "release/release_verify.py", "watch"],
+                    k8s_cluster="prod-std",
+                    slack_disabled=False,
+                )
+        script = captured_manifest["spec"]["template"]["spec"]["containers"][0]["command"][2]  # type: ignore[index]
+        self.assertNotIn("release-people-json", script)
 
     def test_schedule_k8s_window_job_preserves_running_job_and_replaces_failed_job(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -6463,7 +6495,7 @@ class TestK8sWindowRunner(unittest.TestCase):
             (src / "release").mkdir(parents=True)
             (src / "release" / "release_verify.py").write_text("# stub\n", encoding="utf-8")
 
-            # Active job: preserved, neither deleted nor recreated.
+            # Active job: preserved, neither deleted nor recreated, and source tarball is not re-uploaded.
             active_calls: list[list[str]] = []
 
             def fake_active(args: list[str], timeout: float = 120, env: dict[str, str] | None = None) -> str:
@@ -6484,6 +6516,7 @@ class TestK8sWindowRunner(unittest.TestCase):
                     k8s_cluster="prod-std",
                 )
             self.assertEqual([c[3] for c in active_calls if c[0] == "kubectl"], ["get"])
+            self.assertFalse(any(c[:3] == ["gcloud", "storage", "cp"] for c in active_calls))
 
             # Failed job: deleted and recreated cleanly.
             failed_calls: list[list[str]] = []

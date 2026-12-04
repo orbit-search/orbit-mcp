@@ -164,7 +164,7 @@ steps:
           echo "release-verify could not run (exit $${VERIFY_STATUS}); release is unchecked" | tee -a /workspace/release_verify_unchecked >&2
         fi
         python3 release/release_light.py schedule-window --release-id-file /workspace/release_id \
-          || echo "schedule-window failed; the +15/+60 checks may be unchecked. Inspect checks.window_build and: gcloud builds list --region=us-central1 --project=orbit-search --filter='substitutions._RELEASE_ID=$$(cat /workspace/release_id) AND tags=orbit-mcp-release-verify' --format='table(id,status,createTime)'. Reuse a running watch or its completed checks. Submit a replacement only if no watch exists, or every matching watch has ended and required checkpoints are still unchecked. From this commit run: python3 release/release_light.py schedule-window --release-id $$(cat /workspace/release_id) --source-dir /tmp/release-verify-src" | tee -a /workspace/release_verify_unchecked >&2
+          || echo "schedule-window failed; the +15/+60 checks may be unchecked. Inspect checks.window_build and: gcloud container clusters get-credentials prod-std --region us-central1 --project orbit-search && kubectl get jobs -n release-verify -l orbit.io/service=orbit-mcp. Reuse a running watch or its completed checks. Submit a replacement only if no watch exists, or every matching watch has ended and required checkpoints are still unchecked. From this commit run: python3 release/release_light.py schedule-window --k8s-cluster prod-std --release-id $$(cat /workspace/release_id) --source-dir /tmp/release-verify-src" | tee -a /workspace/release_verify_unchecked >&2
         exit 0
     env:
       - RELEASE_WINDOW_K8S_CLUSTER=prod-std

@@ -3786,82 +3786,6 @@ def schedule_k8s_window_job(
     gcs_uri = _window_source_gcs_uri(store_uri, service_name, release_id)
 
     with tempfile.TemporaryDirectory(prefix="release-window-") as tmp:
-        tgz_path = Path(tmp) / f"{job_name}.tgz"
-        with tarfile.open(tgz_path, "w:gz") as tar:
-            for item in sorted(source_dir.rglob("*")):
-                if item.is_file():
-                    tar.add(item, arcname=item.relative_to(source_dir).as_posix())
-        rr.run_command(["gcloud", "storage", "cp", str(tgz_path), gcs_uri, "--quiet"], timeout=300)
-
-        script_lines = [
-            "set -euo pipefail",
-            f"gcloud storage cp {shlex.quote(gcs_uri)} /tmp/src.tgz --quiet",
-            "mkdir -p /workspace && tar -xzf /tmp/src.tgz -C /workspace && cd /workspace",
-        ]
-        if not slack_disabled:
-            script_lines.append(
-                f'export WEBHOOK_ORBIT="$(gcloud secrets versions access latest '
-                f'--secret=slack-webhook-workspace-orbit --project={shlex.quote(project)})"'
-            )
-        if target_cluster:
-            script_lines.extend(
-                [
-                    "mkdir -p /workspace/.kube",
-                    "export KUBECONFIG=/workspace/.kube/config",
-                    f"gcloud container clusters get-credentials {shlex.quote(target_cluster)} "
-                    f"--region {shlex.quote(region)} --project {shlex.quote(project)} --quiet",
-                ]
-            )
-        script_lines.append(" ".join(shlex.quote(arg) for arg in watch_args))
-
-        env_vars = [
-            {"name": "USE_GKE_GCLOUD_AUTH_PLUGIN", "value": "True"},
-            {"name": "RELEASE_SLACK_DISABLED", "value": "1" if slack_disabled else ""},
-            {"name": "RELEASE_AUTO_ROLLBACK", "value": "1" if auto_rollback else ""},
-        ]
-        manifest = {
-            "apiVersion": "batch/v1",
-            "kind": "Job",
-            "metadata": {
-                "name": job_name,
-                "namespace": k8s_namespace,
-                "labels": {
-                    "app.kubernetes.io/name": "release-verify-window",
-                    "orbit.io/service": re.sub(r"[^a-z0-9-]+", "-", service_name.lower()).strip("-")[:63],
-                },
-            },
-            "spec": {
-                "ttlSecondsAfterFinished": 86400,
-                "activeDeadlineSeconds": 14400,
-                "backoffLimit": 1,
-                "template": {
-                    "metadata": {
-                        "labels": {
-                            "app.kubernetes.io/name": "release-verify-window",
-                        }
-                    },
-                    "spec": {
-                        "serviceAccountName": k8s_service_account,
-                        "restartPolicy": "OnFailure",
-                        "nodeSelector": {"orbit.io/tier": "spot"},
-                        "containers": [
-                            {
-                                "name": "watch",
-                                "image": "gcr.io/cloud-builders/kubectl",
-                                "command": ["bash", "-c", "\n".join(script_lines)],
-                                "env": env_vars,
-                                "resources": {
-                                    "requests": {"cpu": "50m", "memory": "256Mi"},
-                                    "limits": {"cpu": "500m", "memory": "1Gi"},
-                                },
-                            }
-                        ],
-                    },
-                },
-            },
-        }
-        manifest_path = Path(tmp) / f"{job_name}.json"
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
         kubeconfig_path = Path(tmp) / "kubeconfig"
         rr.run_command(
             [
@@ -3920,10 +3844,93 @@ def schedule_k8s_window_job(
                     timeout=120,
                 )
             else:
-                # Preserve an already-active watch Job so a duplicate trigger does not disrupt it.
+                # Preserve an already-active watch Job so a duplicate trigger does not disrupt it
+                # or overwrite the GCS source bundle it may still be downloading.
                 should_create = False
 
         if should_create:
+            tgz_path = Path(tmp) / f"{job_name}.tgz"
+            with tarfile.open(tgz_path, "w:gz") as tar:
+                for item in sorted(source_dir.rglob("*")):
+                    if item.is_file():
+                        tar.add(item, arcname=item.relative_to(source_dir).as_posix())
+            rr.run_command(["gcloud", "storage", "cp", str(tgz_path), gcs_uri, "--quiet"], timeout=300)
+
+            script_lines = [
+                "set -euo pipefail",
+                f"gcloud storage cp {shlex.quote(gcs_uri)} /tmp/src.tgz --quiet",
+                "mkdir -p /workspace && tar -xzf /tmp/src.tgz -C /workspace && cd /workspace",
+            ]
+            if not slack_disabled:
+                script_lines.append(
+                    f'export WEBHOOK_ORBIT="$(gcloud secrets versions access latest '
+                    f'--secret=slack-webhook-workspace-orbit --project={shlex.quote(project)})"'
+                )
+                # Public repos omit release/release_people.json and read the map from Secret Manager.
+                if not (source_dir / "release" / "release_people.json").is_file():
+                    script_lines.append(
+                        f'export RELEASE_PEOPLE_JSON="$(gcloud secrets versions access latest '
+                        f'--secret=release-people-json --project={shlex.quote(project)} 2>/dev/null || true)"'
+                    )
+            if target_cluster:
+                script_lines.extend(
+                    [
+                        "mkdir -p /workspace/.kube",
+                        "export KUBECONFIG=/workspace/.kube/config",
+                        f"gcloud container clusters get-credentials {shlex.quote(target_cluster)} "
+                        f"--region {shlex.quote(region)} --project {shlex.quote(project)} --quiet",
+                    ]
+                )
+            script_lines.append(" ".join(shlex.quote(arg) for arg in watch_args))
+
+            env_vars = [
+                {"name": "USE_GKE_GCLOUD_AUTH_PLUGIN", "value": "True"},
+                {"name": "RELEASE_SLACK_DISABLED", "value": "1" if slack_disabled else ""},
+                {"name": "RELEASE_AUTO_ROLLBACK", "value": "1" if auto_rollback else ""},
+            ]
+            manifest = {
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {
+                    "name": job_name,
+                    "namespace": k8s_namespace,
+                    "labels": {
+                        "app.kubernetes.io/name": "release-verify-window",
+                        "orbit.io/service": re.sub(r"[^a-z0-9-]+", "-", service_name.lower()).strip("-")[:63],
+                    },
+                },
+                "spec": {
+                    "ttlSecondsAfterFinished": 86400,
+                    "activeDeadlineSeconds": 14400,
+                    "backoffLimit": 1,
+                    "template": {
+                        "metadata": {
+                            "labels": {
+                                "app.kubernetes.io/name": "release-verify-window",
+                            }
+                        },
+                        "spec": {
+                            "serviceAccountName": k8s_service_account,
+                            "restartPolicy": "OnFailure",
+                            "nodeSelector": {"orbit.io/tier": "spot"},
+                            "containers": [
+                                {
+                                    "name": "watch",
+                                    "image": "gcr.io/cloud-builders/kubectl",
+                                    "command": ["bash", "-c", "\n".join(script_lines)],
+                                    "env": env_vars,
+                                    "resources": {
+                                        "requests": {"cpu": "50m", "memory": "256Mi"},
+                                        "limits": {"cpu": "500m", "memory": "1Gi"},
+                                    },
+                                }
+                            ],
+                        },
+                    },
+                },
+            }
+            manifest_path = Path(tmp) / f"{job_name}.json"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             rr.run_command(
                 ["kubectl", "--kubeconfig", str(kubeconfig_path), "create", "-f", str(manifest_path)],
                 timeout=120,
@@ -3953,6 +3960,7 @@ def cmd_schedule_window(
         shutil.copy2(path, target)
     checkpoints = args.checkpoints or ",".join(str(value) for value in service.checkpoints)
     store_uri = args.store or service.store
+    resolved_release_id = rr.read_record(store, args.release_id)["release_id"]
     k8s_cluster = (getattr(args, "k8s_cluster", "") or os.environ.get("RELEASE_WINDOW_K8S_CLUSTER", "")).strip()
     if k8s_cluster and os.environ.get("RELEASE_WINDOW_RUNNER", "").strip() != "cloud-build":
         watch_args = [
@@ -3964,7 +3972,7 @@ def cmd_schedule_window(
             "--store",
             store_uri,
             "--release-id",
-            args.release_id,
+            resolved_release_id,
             "--checkpoints",
             checkpoints.replace(",", " "),
             "--max-window-minutes",
@@ -3976,7 +3984,7 @@ def cmd_schedule_window(
             region=env.region,
             source_dir=source,
             store_uri=store_uri,
-            release_id=args.release_id,
+            release_id=resolved_release_id,
             watch_args=watch_args,
             k8s_cluster=k8s_cluster,
             k8s_namespace=os.environ.get("RELEASE_WINDOW_K8S_NAMESPACE", "release-verify"),
@@ -3987,7 +3995,7 @@ def cmd_schedule_window(
         )
     else:
         substitutions = (
-            f"_SERVICE={service.name},_STORE={store_uri},_RELEASE_ID={args.release_id},"
+            f"_SERVICE={service.name},_STORE={store_uri},_RELEASE_ID={resolved_release_id},"
             f"_CHECKPOINTS={checkpoints.replace(',', ' ')},_SLACK_DISABLED={'1' if args.no_slack else ''},"
             f"_AUTO_ROLLBACK={'' if args.no_slack else '1'}"
         )
@@ -4012,7 +4020,7 @@ def cmd_schedule_window(
     }
     rr.update_record(
         store,
-        rr.read_record(store, args.release_id)["release_id"],
+        resolved_release_id,
         lambda current: (
             current.setdefault("checks", {}).__setitem__("window_build", window_build),
             ro.merge_plan(current, window_build["checkpoints_minutes"]),
